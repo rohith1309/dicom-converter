@@ -14,7 +14,6 @@ const VIEW_SLOTS = [
 
 export default function CardioDicomSaaS() {
   const [activeTab, setActiveTab] = useState('converter'); // 'converter' | 'echo-ai'
-  const [menuOpen, setMenuOpen] = useState(false);
 
   // --- Batch DICOM Converter State ---
   const [queue, setQueue] = useState([]);
@@ -23,7 +22,7 @@ export default function CardioDicomSaaS() {
   const ffmpegRef = useRef(null);
   const converterSectionRef = useRef(null);
 
-  // --- Local Echo AI (PanEcho + EchoNet) State ---
+  // --- Local Echo AI (Calibrated PanEcho + EchoNet) State ---
   const [localApiUrl, setLocalApiUrl] = useState('http://127.0.0.1:8000/analyze-study');
   const [studyId, setStudyId] = useState('CASE-001');
   const [viewFiles, setViewFiles] = useState({ A4C: null, A2C: null, A3C: null, PLAX: null, PSAX: null });
@@ -107,8 +106,9 @@ export default function CardioDicomSaaS() {
       studyId,
       timestamp: new Date().toISOString(),
       ai_2d_lvdd_grade: localAiResult?.lvdd_grade || 'Not Run',
-      ai_dd_score: localAiResult?.diastolic_dysfunction_score ?? '',
-      ai_la_dilation_score: localAiResult?.la_dilation_score ?? '',
+      ai_dd_prob: localAiResult?.diastolic_dysfunction_score ?? '',
+      ai_la_dilation_prob: localAiResult?.la_dilation_score ?? '',
+      ai_2d_lvef_pct: localAiResult?.estimated_lvef ?? '',
       a4c_recoil_slope: a4cBio.recoil_slope ?? '',
       a4c_emptying_fraction_pct: a4cBio.emptying_fraction ?? '',
       ase2025_ground_truth: aseResult.grade,
@@ -394,13 +394,13 @@ export default function CardioDicomSaaS() {
         </>
       )}
 
-      {/* TAB 2: ECHO AI (LOCAL PANECHO + ECHONET 5-VIEW 2D B-MODE LVDD PIPELINE) */}
+      {/* TAB 2: ECHO AI (LOCAL CALIBRATED PANECHO + ECHONET 5-VIEW 2D B-MODE LVDD PIPELINE) */}
       {activeTab === 'echo-ai' && (
         <main style={{ maxWidth: '900px', margin: '0 auto', padding: '28px 20px 64px 20px' }}>
           {/* Local Endpoint Connection Bar */}
           <div style={{ backgroundColor: '#f0f9ff', border: '1px solid #bae6fd', borderRadius: '12px', padding: '12px 16px', marginBottom: '20px', display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '10px' }}>
             <div style={{ fontSize: '12.5px', color: '#0369a1' }}>
-              <strong>Local PhD AI Engine (PanEcho + EchoNet):</strong> Runs 100% locally on your PC — zero patient files uploaded to cloud.
+              <strong>Local PhD AI Engine (Calibrated PanEcho + EchoNet):</strong> Runs 100% locally on your PC — zero patient files uploaded to cloud.
             </div>
             <input
               type="text"
@@ -485,13 +485,16 @@ export default function CardioDicomSaaS() {
             {aiError && <p style={{ fontSize: '12.5px', color: '#dc2626', fontWeight: '600', margin: '10px 0 0 0' }}>{aiError}</p>}
           </div>
 
-          {/* Block 5A / 5B / 7: Local 2D B-Mode LVDD Prediction & Recoil Biomarkers */}
+          {/* Block 5A / 5B / 7 / 8: Calibrated 2D B-Mode LVDD Prediction, Grad-CAM & Biomarkers */}
           {localAiResult && (
             <div style={{ backgroundColor: '#ecfdf5', border: '2px solid #6ee7b7', borderRadius: '16px', padding: '22px', marginBottom: '20px' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                <span style={{ fontSize: '11px', fontWeight: '800', color: '#065f46' }}>2D B-MODE LVDD PREDICTION (DOPPLER-FREE)</span>
-                <span style={{ backgroundColor: '#10b981', color: '#ffffff', fontSize: '12px', fontWeight: '800', padding: '4px 12px', borderRadius: '999px' }}>
-                  DD Score: {localAiResult.diastolic_dysfunction_score} | LA Dilation: {localAiResult.la_dilation_score}
+                <span style={{ fontSize: '11px', fontWeight: '800', color: '#065f46' }}>
+                  2D B-MODE LVDD PREDICTION (CALIBRATED PANECHO + ECHONET)
+                </span>
+                <span style={{ backgroundColor: '#059669', color: '#ffffff', fontSize: '12px', fontWeight: '800', padding: '4px 12px', borderRadius: '999px' }}>
+                  DD Prob: {localAiResult.diastolic_dysfunction_score ?? 'N/A'} | LA Dilation Prob: {localAiResult.la_dilation_score ?? 'N/A'}
+                  {localAiResult.estimated_lvef !== null && localAiResult.estimated_lvef !== undefined ? ` | 2D LVEF: ${localAiResult.estimated_lvef}%` : ''}
                 </span>
               </div>
 
@@ -499,17 +502,27 @@ export default function CardioDicomSaaS() {
                 {localAiResult.lvdd_grade}
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '12px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '12px' }}>
                 {Object.entries(localAiResult.views || {}).map(([vName, vData]) => (
                   <div key={vName} style={{ backgroundColor: '#ffffff', borderRadius: '12px', padding: '12px', border: '1px solid #a7f3d0' }}>
-                    <div style={{ fontWeight: '800', fontSize: '13px', marginBottom: '6px' }}>{vName} ({vData.frames} frames)</div>
+                    <div style={{ fontWeight: '800', fontSize: '13px', marginBottom: '6px' }}>
+                      {vName} ({vData.frames} frames) — Grad-CAM + Cavity Contour
+                    </div>
                     {vData.preview_jpeg && (
                       <img src={vData.preview_jpeg} alt={vName} style={{ width: '100%', borderRadius: '8px', marginBottom: '8px' }} />
                     )}
-                    <div style={{ fontSize: '12px', color: '#334155', lineHeight: '1.5' }}>
-                      <div><strong>Recoil Slope:</strong> {vData.biomarkers?.recoil_slope} px/frame</div>
-                      <div><strong>Emptying Fraction:</strong> {vData.biomarkers?.emptying_fraction}%</div>
+                    <div style={{ fontSize: '12px', color: '#334155', lineHeight: '1.5', marginBottom: '8px' }}>
+                      <div><strong>Early Diastolic Recoil Slope:</strong> {vData.biomarkers?.recoil_slope} px/frame</div>
+                      <div><strong>Chamber Emptying Fraction:</strong> {vData.biomarkers?.emptying_fraction}%</div>
                     </div>
+                    <details style={{ fontSize: '11px', color: '#475569' }}>
+                      <summary style={{ cursor: 'pointer', fontWeight: '700', color: '#0284c7' }}>
+                        View All {Object.keys(vData.predictions || {}).length} PanEcho Task Outputs
+                      </summary>
+                      <pre style={{ marginTop: '6px', padding: '8px', backgroundColor: '#f8fafc', borderRadius: '6px', overflowX: 'auto', fontSize: '10.5px' }}>
+                        {JSON.stringify(vData.predictions, null, 2)}
+                      </pre>
+                    </details>
                   </div>
                 ))}
               </div>
