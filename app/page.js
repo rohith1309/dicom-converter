@@ -2,7 +2,7 @@
 
 import { useState, useRef } from 'react';
 import dicomParser from 'dicom-parser';
-import { classifyASE2025 } from '../lib/ase2025';
+import { classifyASE2025 } from './lib/ase2025';
 
 export default function CardioDicomSaaS() {
   const [activeTab, setActiveTab] = useState('phd'); // 'phd' | 'converter'
