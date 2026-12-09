@@ -1,0 +1,16 @@
+fastapi
+uvicorn[standard]
+python-multipart
+pydicom
+pylibjpeg
+pylibjpeg-libjpeg
+opencv-python-headless
+numpy
+scipy
+scikit-image
+pandas
+einops
+pyyaml
+requests
+tqdm
+timm
