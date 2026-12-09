@@ -1,5 +1,6 @@
 import io
 import os
+import tempfile
 import base64
 import numpy as np
 import cv2
@@ -9,7 +10,7 @@ from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Annotated
 
-app = FastAPI(title="Coolify CardioDICOM PhD Echo AI Engine")
+app = FastAPI(title="EchoLVDD AI Engine — Multi-View 2D B-Mode LVDD & LAP Grading")
 
 allowed_origins = os.getenv("ALLOWED_ORIGINS", "*").split(",")
 app.add_middleware(
@@ -21,7 +22,6 @@ app.add_middleware(
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-print("Loading calibrated PanEcho backbone...")
 panecho_model = torch.hub.load(
     "CarDS-Yale/PanEcho",
     "PanEcho",
@@ -44,19 +44,44 @@ def health_check():
     return {"status": "ok", "device": str(device), "tasks_loaded": len(TASK_META)}
 
 
-def preprocess_dicom_cine(file_bytes: bytes, target_frames: int = 16):
+def load_cine_frames(file_bytes: bytes, filename: str):
+    """Supports raw DICOM (.dcm) as well as AVI/MP4 2D B-mode cine loops."""
+    lower = filename.lower()
+    if lower.endswith((".mp4", ".avi", ".mov", ".mpeg")):
+        with tempfile.NamedTemporaryFile(suffix=os.path.splitext(lower)[1], delete=False) as tmp:
+            tmp.write(file_bytes)
+            tmp_path = tmp.name
+        try:
+            cap = cv2.VideoCapture(tmp_path)
+            frames = []
+            while True:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                frames.append(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            cap.release()
+            if not frames:
+                raise ValueError("Unable to decode video frames.")
+            return np.stack(frames, axis=0)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
     ds = pydicom.dcmread(io.BytesIO(file_bytes))
     arr = ds.pixel_array
-
     if arr.ndim == 2:
         arr = arr[np.newaxis, ..., np.newaxis]
     elif arr.ndim == 3 and arr.shape[-1] in (3, 4):
         arr = arr[np.newaxis, ...]
     elif arr.ndim == 3:
         arr = arr[..., np.newaxis]
+    return arr
 
+
+def preprocess_cine(file_bytes: bytes, filename: str, target_frames: int = 16):
+    arr = load_cine_frames(file_bytes, filename)
     num_frames, h, w = arr.shape[:3]
-    arr[:, : int(h * 0.09), :, :] = 0  # HIPAA/IRB PHI header masking
+    arr[:, : int(h * 0.09), :, :] = 0  # Mask top PHI banner
 
     indices = np.linspace(0, num_frames - 1, target_frames).astype(int)
     sampled_224, sampled_112 = [], []
@@ -84,11 +109,8 @@ def preprocess_dicom_cine(file_bytes: bytes, target_frames: int = 16):
 
 
 def compute_convnext_saliency_overlay(tensor_panecho: torch.Tensor, mid_frame_224: np.ndarray):
-    """Extracts spatial activation maps from PanEcho's ConvNeXt backbone stages."""
     with torch.no_grad():
         mid_t = tensor_panecho.shape[2] // 2
-        frame_tensor = tensor_panecho[:, :, mid_t, :, :]  # (1, 3, 224, 224)
-
         target_module = None
         for attr_path in [("encoder", "model", "stages"), ("encoder", "backbone", "stages"), ("encoder", "model", "features")]:
             obj = panecho_model
@@ -107,7 +129,7 @@ def compute_convnext_saliency_overlay(tensor_panecho: torch.Tensor, mid_frame_22
             hook.remove()
 
             if activations:
-                feat = activations[0]  # (B*T, C, H, W)
+                feat = activations[0]
                 idx = min(mid_t, feat.shape[0] - 1)
                 cam = feat[idx].abs().mean(dim=0).cpu().numpy()
                 cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-6)
@@ -120,18 +142,14 @@ def compute_convnext_saliency_overlay(tensor_panecho: torch.Tensor, mid_frame_22
 
 
 def extract_sector_locked_recoil(sampled_112: list, overlay_base: np.ndarray):
-    """Tracks intracardiac cavity area strictly inside the main ultrasound fan cone."""
     stack_gray = np.stack([cv2.cvtColor(f, cv2.COLOR_RGB2GRAY) for f in sampled_112], axis=0)
-    # Identify active ultrasound fan sector via temporal intensity variation + brightness
     temporal_activity = (stack_gray.max(axis=0) > 12).astype(np.uint8)
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(temporal_activity)
 
     fan_mask = np.zeros_like(temporal_activity)
     if num_labels > 1:
-        # Keep only the single largest connected component (the ultrasound fan cone)
         largest_label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
         fan_mask = (labels == largest_label).astype(np.uint8)
-        # Erode inward & crop top 18% apex so probe marker 'P' is excluded
         fan_mask = cv2.erode(fan_mask, np.ones((9, 9), np.uint8), iterations=2)
         fan_mask[: int(112 * 0.18), :] = 0
 
@@ -189,7 +207,7 @@ async def analyze_study(
 
     for upload, view_name in zip(files, views):
         raw_bytes = await upload.read()
-        tensor_panecho, total_frames, mid_frame, sampled_112 = preprocess_dicom_cine(raw_bytes)
+        tensor_panecho, total_frames, mid_frame, sampled_112 = preprocess_cine(raw_bytes, upload.filename or "clip.dcm")
 
         with torch.no_grad():
             raw_preds = panecho_model(tensor_panecho)
@@ -243,22 +261,33 @@ async def analyze_study(
     true_ef = round(float(np.mean(ef_values)), 1) if ef_values else None
     avg_g23 = float(np.mean(grade23_probs)) if grade23_probs else 0.0
 
+    # ASE-aligned LVDD Grading + LAP Estimation
     if true_dd_score < 0.40:
         lvdd_grade = "Normal"
-        justification = f"Normal myocardial relaxation pattern across {len(view_outputs)} views (DD prob {true_dd_score:.2f}, LA dilation prob {true_la_score:.2f})."
+        lap_status = "Normal LAP"
+        justification = f"Preserved myocardial relaxation across {len(view_outputs)} views (DD prob {true_dd_score:.2f}, LA dilation prob {true_la_score:.2f}) consistent with Normal diastolic function and Normal LAP."
     elif avg_g23 >= 0.45 or (true_la_score >= 0.65 and true_dd_score >= 0.70):
-        lvdd_grade = "Grade 3 (Critical)" if true_dd_score >= 0.82 else "Grade 2"
-        justification = f"Elevated filling-pressure signature detected: abnormal diastolic relaxation prob {true_dd_score:.2f} combined with LA remodeling/dilation prob {true_la_score:.2f} (Mod/Severe prob {avg_g23:.2f})."
+        if true_dd_score >= 0.82:
+            lvdd_grade = "Grade III"
+            lap_status = "Increased LAP (Marked)"
+            justification = f"Restrictive mechanical filling signature (DD prob {true_dd_score:.2f}, Mod/Severe prob {avg_g23:.2f}) with marked LA remodeling (LA prob {true_la_score:.2f}), consistent with Grade III LVDD and markedly increased LAP."
+        else:
+            lvdd_grade = "Grade II"
+            lap_status = "Increased LAP (Mild/Moderate)"
+            justification = f"Pseudonormal relaxation pattern (DD prob {true_dd_score:.2f}, Mod/Severe prob {avg_g23:.2f}) with LA enlargement (LA prob {true_la_score:.2f}), consistent with Grade II LVDD and elevated LAP."
     elif true_la_score >= 0.50 or true_dd_score >= 0.62:
-        lvdd_grade = "Grade 2"
-        justification = f"Impaired relaxation (DD prob {true_dd_score:.2f}) accompanied by left atrial dilation (LA prob {true_la_score:.2f}), consistent with Grade 2 pseudonormal filling."
+        lvdd_grade = "Grade II"
+        lap_status = "Increased LAP (Mild/Moderate)"
+        justification = f"Impaired relaxation (DD prob {true_dd_score:.2f}) accompanied by LA dilation (LA prob {true_la_score:.2f}), consistent with Grade II LVDD and increased LAP."
     else:
-        lvdd_grade = "Grade 1"
-        justification = f"Impaired early diastolic relaxation (DD prob {true_dd_score:.2f}) without significant LA enlargement (LA prob {true_la_score:.2f}), consistent with Grade 1."
+        lvdd_grade = "Grade I"
+        lap_status = "Normal LAP"
+        justification = f"Impaired early diastolic relaxation (DD prob {true_dd_score:.2f}) without LA enlargement (LA prob {true_la_score:.2f}), consistent with Grade I LVDD and Normal LAP."
 
     return {
         "device": str(device),
         "lvdd_grade": lvdd_grade,
+        "lap_status": lap_status,
         "justification": justification,
         "diastolic_dysfunction_score": true_dd_score,
         "la_dilation_score": true_la_score,
