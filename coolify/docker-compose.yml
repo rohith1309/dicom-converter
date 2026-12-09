@@ -1,0 +1,30 @@
+services:
+  frontend:
+    build:
+      context: ..
+      dockerfile: coolify/Dockerfile.frontend
+      args:
+        NEXT_PUBLIC_ECHO_AI_URL: ${NEXT_PUBLIC_ECHO_AI_URL}
+    environment:
+      - NEXT_PUBLIC_ECHO_AI_URL=${NEXT_PUBLIC_ECHO_AI_URL}
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-*}
+    volumes:
+      - torch_cache:/root/.cache/torch/hub
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  torch_cache:
