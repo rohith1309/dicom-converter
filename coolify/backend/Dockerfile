@@ -15,7 +15,6 @@ RUN pip install --no-cache-dir torch torchvision --index-url https://download.py
 
 COPY server.py .
 
-# Pre-cache PanEcho repository & calibrated task weights inside image
 RUN python -c "import torch; torch.hub.load('CarDS-Yale/PanEcho', 'PanEcho', pretrained=True, activations=True, trust_repo=True)"
 
 EXPOSE 8000
