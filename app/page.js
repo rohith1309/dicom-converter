@@ -1,1149 +1,700 @@
 'use client';
 
-import { useState, useRef } from 'react';
+import React, { useState, useRef } from 'react';
 
-const REQUIRED_VIEWS = ['PLAX', 'PSAX', 'A4C', 'A2C', 'A3C'];
-const BACKEND_URL = process.env.NEXT_PUBLIC_ECHO_AI_URL || 'http://127.0.0.1:8000/analyze-study';
+const STANDARD_VIEWS = ['PLAX', 'PSAX', 'A4C', 'A2C', 'A3C'];
 
-// 1. ALL NON-DOPPLER QUANTIFYING PARAMETERS (2D B-Mode, Speckle-Tracking & M-Mode)
-const NON_DOPPLER_PARAMETERS = [
-  {
-    id: 'lars',
-    name: 'Left Atrial Reservoir Strain (LARS)',
-    view: 'A4C / A2C (2D STE)',
-    normal: '> 23% (healthy mean ~39%)',
-    grade1: '19% – 23% (mildly reduced)',
-    grade2: '≤ 18% (elevated LAP threshold)',
-    grade3: '< 12% – 14% (marked LA stiffness)',
-    source: 'ASE/EACVI Diastolic Function Guidelines, JASE 2025; Nagueh & Khan, JACC Cardiovasc Imaging 2023',
-  },
-  {
-    id: 'lascd',
-    name: 'Left Atrial Conduit Strain (LAScd)',
-    view: 'A4C / A2C (2D STE)',
-    normal: '≥ 18% – 23% (absolute)',
-    grade1: '12% – 17% (early relaxation impairment)',
-    grade2: '8% – 12%',
-    grade3: '< 8% (restrictive filling)',
-    source: 'EACVI/ASE Consensus on LA Deformation, Eur Heart J Cardiovasc Imaging 2018 / JASE 2025',
-  },
-  {
-    id: 'lasct',
-    name: 'Left Atrial Contractile Strain (LASct)',
-    view: 'A4C / A2C (2D STE)',
-    normal: '≥ 12% – 17% (absolute)',
-    grade1: '≥ 14% – 18% (compensatory booster pump)',
-    grade2: '8% – 12% (declining booster)',
-    grade3: '< 6% – 8% (LA mechanical failure)',
-    source: 'EACVI/ASE LA Strain Standardization Task Force, Eur Heart J Cardiovasc Imaging 2018 / JASE 2025',
-  },
-  {
-    id: 'lavi',
-    name: 'Left Atrial Volume Index (LAVi)',
-    view: 'A4C + A2C Biplane (2D)',
-    normal: '16 – 34 mL/m²',
-    grade1: '≤ 34 mL/m² (or borderline 34–38)',
-    grade2: '> 34 mL/m² (35 – 48 mL/m²)',
-    grade3: '> 48 mL/m² (severe chronic remodeling)',
-    source: 'ASE/EACVI LV Diastolic Function Guidelines, JASE 2025',
-  },
-  {
-    id: 'laef',
-    name: 'LA Total Emptying Fraction (LAEF)',
-    view: 'A4C / A2C (2D Cine)',
-    normal: '≥ 50% (range 45% – 68%)',
-    grade1: '45% – 52%',
-    grade2: '35% – 44% (impaired reservoir emptying)',
-    grade3: '< 35% (severe LA dysfunction)',
-    source: 'ASE/EACVI Chamber Quantification & Diastolic Guidelines, JASE 2015 / 2025',
-  },
-  {
-    id: 'laei',
-    name: 'LA Expansion Index (LAEI)',
-    view: 'A4C / A2C (2D Vol)',
-    normal: '≥ 100% – 130%',
-    grade1: '80% – 100%',
-    grade2: '50% – 79%',
-    grade3: '< 50% (markedly elevated LVEDP)',
-    source: 'Hsiao et al. / ASE Diastolic Mechanics Compendium, JASE 2025',
-  },
-  {
-    id: 'lv_gls',
-    name: 'LV Global Longitudinal Strain (LV GLS)',
-    view: 'A4C + A2C + A3C (2D STE)',
-    normal: '≤ -18% (more negative, -18% to -24%)',
-    grade1: '-16% to -18% (subclinical dysfunction)',
-    grade2: '-14% to -16%',
-    grade3: '> -14% (less negative)',
-    source: 'ASE/EACVI Strain Standardization & HFpEF Guidelines, JASE 2025',
-  },
-  {
-    id: 'sre',
-    name: 'LV Early Diastolic Strain Rate (SR_E)',
-    view: 'A4C / A2C / A3C (2D STE)',
-    normal: '≥ 1.0 – 1.2 s⁻¹',
-    grade1: '0.75 – 0.99 s⁻¹ (slowed recoil)',
-    grade2: '0.55 – 0.74 s⁻¹',
-    grade3: '< 0.55 s⁻¹',
-    source: 'EACVI/ASE Speckle-Tracking Diastology Consensus, JASE 2025',
-  },
-  {
-    id: 'mapse',
-    name: 'Mitral Annular Plane Systolic Excursion (MAPSE)',
-    view: 'A4C (2D / M-Mode)',
-    normal: '≥ 12 – 15 mm',
-    grade1: '10 – 12 mm (reduced long-axis recoil)',
-    grade2: '8 – 10 mm',
-    grade3: '< 8 mm',
-    source: 'ASE/EACVI Longitudinal Function & Diastology Standards, JASE 2025',
-  },
-  {
-    id: 'dws',
-    name: 'LV Diastolic Wall Strain (DWS)',
-    view: 'PLAX / PSAX (2D / M-Mode)',
-    normal: '≥ 0.33 – 0.40',
-    grade1: '0.28 – 0.33',
-    grade2: '0.22 – 0.27 (increased myocardial stiffness)',
-    grade3: '< 0.22 (high passive chamber stiffness)',
-    source: 'Ohtani et al. / Takeda et al., JACC & JASE Diastolic Stiffness Reference 2024',
-  },
-  {
-    id: 'lvmi',
-    name: 'LV Mass Index (LVMi) & RWT',
-    view: 'PLAX / PSAX (2D)',
-    normal: '♂ ≤115 / ♀ ≤95 g/m² (RWT ≤0.42)',
-    grade1: 'Mild concentric remodeling / LVH',
-    grade2: 'Moderate LVH (♂ >131 / ♀ >108 g/m²)',
-    grade3: 'Severe LVH (♂ ≥149 / ♀ ≥122 g/m²)',
-    source: 'ASE/EACVI Cardiac Chamber Quantification Guidelines, JASE 2015 / 2025',
-  },
-  {
-    id: 'lvef',
-    name: '2D LV Ejection Fraction (LVEF)',
-    view: 'A4C + A2C Biplane (2D)',
-    normal: '≥ 52% (♂) / ≥ 54% (♀) [≥50% HFpEF]',
-    grade1: '≥ 50% (preserved) or < 50% (HFrEF)',
-    grade2: '≥ 50% (preserved) or < 50% (HFrEF)',
-    grade3: '≥ 50% (preserved) or < 50% (HFrEF)',
-    source: 'ASE/EACVI Diastolic Function Guidelines (Algorithm A vs B), JASE 2025',
-  },
-];
+const DOPPLER_MMODE_RE = /(doppler|\bcw\b|\bpw\b|\btdi\b|tissue|color|\bcfm\b|mmode|m-mode|m_mode|spectral|subcostal|suprasternal|\bivc\b)/i;
 
-// 2. ALL ASE 2025 DOPPLER PARAMETERS (From ASE 2025 Flowchart & Guidelines)
-const ASE_2025_DOPPLER_PARAMETERS = [
-  {
-    id: 'e_prime',
-    name: 'Mitral Annular e′ Velocity (TDI)',
-    view: 'A4C (Septal & Lateral TDI)',
-    normal: 'Septal > 7, Lateral > 10, Avg > 6.5 cm/s',
-    grade1: 'Septal ≤ 6, Lateral ≤ 7, or Avg ≤ 6.5 cm/s',
-    grade2: 'Septal ≤ 6, Lateral ≤ 7, or Avg ≤ 6.5 cm/s',
-    grade3: 'Septal ≤ 6, Lateral ≤ 7, or Avg ≤ 6.5 cm/s',
-    source: 'ASE/EACVI Recommendations for LV Diastolic Function, JASE July 2025',
-  },
-  {
-    id: 'e_e_prime',
-    name: 'Average E/e′ Ratio',
-    view: 'A4C (PW Mitral + TDI)',
-    normal: 'Avg < 8 (Septal < 15, Lateral < 13)',
-    grade1: 'Avg < 8 – 13 (Normal LAP)',
-    grade2: 'Avg ≥ 14 (Septal ≥ 15 or Lateral ≥ 13)',
-    grade3: 'Avg ≥ 14 (often > 18 – 20)',
-    source: 'ASE/EACVI Recommendations for LV Diastolic Function, JASE July 2025',
-  },
-  {
-    id: 'tr_vmax',
-    name: 'Peak TR Velocity (TR Vmax) / PASP',
-    view: 'A4C / PSAX / Subcostal (CW)',
-    normal: 'TR Vmax < 2.8 m/s (PASP < 35 mmHg)',
-    grade1: 'TR Vmax < 2.8 m/s (Normal LAP)',
-    grade2: 'TR Vmax ≥ 2.8 m/s (PASP ≥ 35 mmHg)',
-    grade3: 'TR Vmax ≥ 2.8 m/s (markedly elevated)',
-    source: 'ASE/EACVI Recommendations for LV Diastolic Function, JASE July 2025',
-  },
-  {
-    id: 'ea_ratio',
-    name: 'Mitral Inflow E/A Ratio',
-    view: 'A4C Mitral Leaflet Tips (PW)',
-    normal: '0.8 – 2.0 (with normal e′ & Normal LAP)',
-    grade1: 'E/A ≤ 0.8 (with Normal LAP)',
-    grade2: '0.8 < E/A < 2.0 (with Increased LAP)',
-    grade3: 'E/A ≥ 2.0 (Restrictive + Increased LAP)',
-    source: 'ASE/EACVI LV Diastolic Function & LAP Flowchart, JASE July 2025',
-  },
-  {
-    id: 'dt',
-    name: 'Mitral E-Wave Deceleration Time (DT)',
-    view: 'A4C Mitral Tips (PW)',
-    normal: '160 – 220 ms',
-    grade1: '> 200 – 240 ms (prolonged relaxation)',
-    grade2: '160 – 200 ms (pseudonormalized)',
-    grade3: '< 150 – 160 ms (rapid early deceleration)',
-    source: 'ASE/EACVI Recommendations for LV Diastolic Function, JASE July 2025',
-  },
-  {
-    id: 'pv_sd',
-    name: 'Pulmonary Vein S/D Velocity Ratio',
-    view: 'A4C Right Upper PV (PW)',
-    normal: 'S/D > 0.67 (S ≥ D in adults)',
-    grade1: 'S/D > 0.67 (Normal LAP)',
-    grade2: 'S/D ≤ 0.67 (blunted systolic forward flow)',
-    grade3: 'S/D ≤ 0.67 (marked diastolic predominance)',
-    source: 'ASE/EACVI Supplemental LAP Criteria, JASE July 2025',
-  },
-  {
-    id: 'pv_ar_a',
-    name: 'Pulmonary Vein Ar – Mitral A Duration',
-    view: 'A4C PV + Mitral Inflow (PW)',
-    normal: 'Ar – A < 0 ms (or < 30 ms)',
-    grade1: 'Ar – A < 30 ms (Normal LVEDP)',
-    grade2: 'Ar – A ≥ 30 ms (elevated LVEDP)',
-    grade3: 'Ar – A ≥ 30 ms (markedly prolonged Ar)',
-    source: 'ASE/EACVI Diastolic Function Guidelines, JASE July 2025',
-  },
-  {
-    id: 'ivrt',
-    name: 'Isovolumic Relaxation Time (IVRT)',
-    view: 'A5C / A3C LVOT-Mitral (CW)',
-    normal: '70 – 90 ms',
-    grade1: '> 90 – 100 ms (delayed MV opening)',
-    grade2: '≤ 70 ms (if supplemental criteria needed)',
-    grade3: '< 60 – 70 ms (early MV opening from high LAP)',
-    source: 'ASE/EACVI Supplemental LAP Criteria, JASE July 2025',
-  },
-  {
-    id: 'l_wave',
-    name: 'Mid-Diastolic Mitral L-Wave Velocity',
-    view: 'A4C Mitral Inflow (PW)',
-    normal: 'Absent (or < 20 cm/s)',
-    grade1: 'Absent',
-    grade2: 'Present (≥ 20 – 40 cm/s)',
-    grade3: 'Prominent (≥ 40 cm/s)',
-    source: 'ASE/EACVI Diastolic Function Guidelines, JASE July 2025',
-  },
-];
-
-function detectViewFromFilename(filename) {
-  const upper = filename.toUpperCase();
-  for (const v of REQUIRED_VIEWS) {
-    if (upper.includes(v)) return v;
+function classifyClipFilename(filename) {
+  const clean = filename.toLowerCase();
+  if (!/\.(dcm|dic|dicom|mp4|avi|mov|mpeg)$/i.test(clean) && clean.includes('.')) {
+    return { status: 'skip', view: null };
   }
-  if (upper.includes('4CH') || upper.includes('AP4')) return 'A4C';
-  if (upper.includes('2CH') || upper.includes('AP2')) return 'A2C';
-  if (upper.includes('3CH') || upper.includes('AP3') || upper.includes('APLAX')) return 'A3C';
-  if (upper.includes('LONG')) return 'PLAX';
-  if (upper.includes('SHORT') || upper.includes('SAX')) return 'PSAX';
-  return null;
+  if (DOPPLER_MMODE_RE.test(clean)) {
+    return { status: 'skip', view: null };
+  }
+  const up = filename.toUpperCase();
+  if (/(^|[^A-Z0-9])(PLAX|PARASTERNAL_LONG|LAX)([^A-Z0-9]|$)/.test(up)) return { status: 'matched', view: 'PLAX' };
+  if (/(^|[^A-Z0-9])(PSAX|PARASTERNAL_SHORT|SAX)([^A-Z0-9]|$)/.test(up)) return { status: 'matched', view: 'PSAX' };
+  if (/(^|[^A-Z0-9])(A4C|AP4|APICAL_4|4CH)([^A-Z0-9]|$)/.test(up)) return { status: 'matched', view: 'A4C' };
+  if (/(^|[^A-Z0-9])(A2C|AP2|APICAL_2|2CH)([^A-Z0-9]|$)/.test(up)) return { status: 'matched', view: 'A2C' };
+  if (/(^|[^A-Z0-9])(A3C|AP3|APICAL_3|3CH|APLAX)([^A-Z0-9]|$)/.test(up)) return { status: 'matched', view: 'A3C' };
+  return { status: 'candidate_2d', view: 'AUTO' };
 }
 
-function inferGroundTruthFromPath(pathStr) {
-  const upper = pathStr.toUpperCase();
-  if (upper.includes('GRADE_3') || upper.includes('GRADE-3') || upper.includes('GRADE3') || upper.includes('G3')) return 'Grade III';
-  if (upper.includes('GRADE_2') || upper.includes('GRADE-2') || upper.includes('GRADE2') || upper.includes('G2')) return 'Grade II';
-  if (upper.includes('GRADE_1') || upper.includes('GRADE-1') || upper.includes('GRADE1') || upper.includes('G1')) return 'Grade I';
-  if (upper.includes('NORMAL') || upper.includes('CONTROL')) return 'Normal';
-  return 'Unlabeled';
-}
+const NON_DOPPLER_PARAMS = [
+  { name: '1. Left Atrial Reservoir Strain (LARS)', normal: '> 23% (Mean ~39%)', g1: '20% – 23%', g2: '≤ 18%', g3: '< 15%', ref: 'JASE / ASE-EACVI 2025' },
+  { name: '2. Left Atrial Conduit Strain (LAScd)', normal: '≥ 18% – 23%', g1: '14% – 17%', g2: '10% – 13%', g3: '< 10%', ref: 'EACVI Consensus' },
+  { name: '3. Left Atrial Contractile Strain (LASct)', normal: '≥ 12% – 17%', g1: '≥ 14% (Augmented)', g2: '8% – 11%', g3: '< 8%', ref: 'EACVI Consensus' },
+  { name: '4. Left Atrial Volume Index (LAVi)', normal: '16 – 34 mL/m²', g1: '≤ 34 mL/m²', g2: '> 34 mL/m²', g3: '> 48 mL/m²', ref: 'ASE / EACVI 2025' },
+  { name: '5. LA Total Emptying Fraction (LAEF)', normal: '≥ 50% (45–68%)', g1: '45% – 49%', g2: '35% – 44%', g3: '< 35%', ref: 'JASE 2D LA Function' },
+  { name: '6. LA Expansion Index (LAEI)', normal: '≥ 100% – 130%', g1: '80% – 99%', g2: '50% – 79%', g3: '< 50%', ref: '2D Volumetric Index' },
+  { name: '7. LV Global Longitudinal Strain (LV GLS)', normal: '≤ -18%', g1: '-16% to -18%', g2: '-13% to -15.9%', g3: '> -13%', ref: 'ASE Strain Guidelines' },
+  { name: '8. LV Early Diastolic Strain Rate (SR_E)', normal: '≥ 1.0 – 1.2 s⁻¹', g1: '0.8 – 0.99 s⁻¹', g2: '0.6 – 0.79 s⁻¹', g3: '< 0.6 s⁻¹', ref: '2D STE Diastolic Rate' },
+  { name: '9. Mitral Annular Plane Systolic Excursion (MAPSE)', normal: '≥ 12 – 15 mm', g1: '10 – 11.9 mm', g2: '8 – 9.9 mm', g3: '< 8 mm', ref: '2D/M-Mode Annular Motion' },
+  { name: '10. LV Diastolic Wall Strain (DWS)', normal: '≥ 0.33 – 0.40', g1: '0.28 – 0.32', g2: '0.22 – 0.27', g3: '< 0.22', ref: 'Takeda et al. / JACC' },
+  { name: '11. LV Mass Index (LVMi) & RWT', normal: 'M ≤115 / F ≤95 g/m²; RWT ≤0.42', g1: 'Mild Concentric Remodeling', g2: 'LVH (RWT >0.42)', g3: 'Severe LVH', ref: 'ASE Chamber Quant.' },
+  { name: '12. 2D LV Ejection Fraction (LVEF)', normal: 'M ≥52% / F ≥54% (HFpEF ≥50%)', g1: 'Preserved (≥50%)', g2: 'Preserved (≥50%)', g3: 'Preserved / Reduced', ref: 'ASE / EACVI 2025' },
+];
 
-export default function EdfAiPlatform() {
-  const [activeTab, setActiveTab] = useState('batch'); // 'batch' | 'single' | 'training'
-  const [sideBannerTab, setSideBannerTab] = useState('non-doppler'); // 'non-doppler' | 'doppler'
-  const [openParamIds, setOpenParamIds] = useState({ lars: true, e_prime: true });
+const ASE_DOPPLER_PARAMS = [
+  { name: "1. Mitral Annular e' Velocity", normal: "Septal ≥7, Lateral ≥10 cm/s", g1: "Septal ≤6 / Lat ≤7 cm/s", g2: "Reduced + ↑LAP", g3: "Markedly Reduced", ref: "ASE/EACVI July 2025" },
+  { name: "2. Average E/e' Ratio", normal: "≤ 8 (Avg < 14)", g1: "< 14 (Normal LAP)", g2: "Avg ≥ 14 (Sept ≥15, Lat ≥13)", g3: "≥ 14 (Often > 20)", ref: "ASE/EACVI July 2025" },
+  { name: "3. TR Vmax / PASP", normal: "< 2.8 m/s (< 35 mmHg)", g1: "< 2.8 m/s", g2: "≥ 2.8 m/s (PASP ≥35 mmHg)", g3: "≥ 2.8 m/s (Elevated)", ref: "ASE/EACVI July 2025" },
+  { name: "4. Mitral Inflow E/A Ratio", normal: "0.8 – 2.0", g1: "≤ 0.8 (E ≤ 50 cm/s)", g2: "0.8 < E/A < 2.0", g3: "≥ 2.0", ref: "ASE/EACVI July 2025" },
+  { name: "5. E-Wave Deceleration Time (DT)", normal: "160 – 220 ms", g1: "> 200 – 240 ms", g2: "160 – 200 ms", g3: "< 150 – 160 ms", ref: "ASE/EACVI 2025" },
+  { name: "6. Pulmonary Vein S/D Ratio", normal: "S > D (S/D > 1.0)", g1: "S > D", g2: "S/D ≤ 0.67 (S < D)", g3: "Marked S Blunting", ref: "ASE/EACVI July 2025" },
+  { name: "7. Pulmonary Vein Ar – A Duration", normal: "< 0 ms (Ar ≤ A)", g1: "< 30 ms", g2: "≥ 30 ms", g3: "≥ 30 ms", ref: "ASE/EACVI 2025" },
+  { name: "8. Isovolumic Relaxation Time (IVRT)", normal: "70 – 90 ms", g1: "> 90 – 100 ms", g2: "≤ 70 ms", g3: "< 60 ms", ref: "ASE/EACVI July 2025" },
+  { name: "9. Mid-Diastolic L-Wave", normal: "Absent", g1: "Absent", g2: "Present (> 20 cm/s)", g3: "Prominent (> 20 cm/s)", ref: "ASE/EACVI 2025" },
+];
 
-  // Single-study state
-  const [singleStudyId, setSingleStudyId] = useState('PATIENT-001');
-  const [singleFiles, setSingleFiles] = useState({ PLAX: null, PSAX: null, A4C: null, A2C: null, A3C: null });
+export default function EchoDiastolicFunctionApp() {
+  // Active Top Navigation Tab: 'multi' | 'uni' | 'training'
+  const [activeNav, setActiveNav] = useState('multi');
+  // Right-Hand Reference Panel Tab: 'arch' | 'nondoppler' | 'doppler'
+  const [sideTab, setSideTab] = useState('arch');
+  const [openAccordion, setOpenAccordion] = useState(0);
 
-  // Multi-folder evaluation queue
-  const [batchQueue, setBatchQueue] = useState([]);
-  const [isRunning, setIsRunning] = useState(false);
-  const [progressText, setProgressText] = useState('');
-  const [errorMsg, setErrorMsg] = useState('');
-  const [selectedStudyResult, setSelectedStudyResult] = useState(null);
+  // Multi-Assess State
+  const [batchStudies, setBatchStudies] = useState([]);
+  const [batchResults, setBatchResults] = useState({});
+  const [isBatchRunning, setIsBatchRunning] = useState(false);
 
-  // Echo AI Training Cohort Builder state
-  const [trainingCohort, setTrainingCohort] = useState([]);
-  const [trainingCohortLabel, setTrainingCohortLabel] = useState('Auto-Detect from Folder Name');
+  // Uni-Assess State
+  const [singleStudy, setSingleStudy] = useState(null);
+  const [singleResult, setSingleResult] = useState(null);
+  const [isSingleRunning, setIsSingleRunning] = useState(false);
 
-  const singleFolderInputRef = useRef(null);
-  const multiFolderInputRef = useRef(null);
-  const trainingFolderInputRef = useRef(null);
+  // Training Manifest State
+  const [trainingRows, setTrainingRows] = useState([]);
 
-  const toggleParamAccordion = (id) => {
-    setOpenParamIds((prev) => ({ ...prev, [id]: !prev[id] }));
-  };
+  const multiInputRef = useRef(null);
+  const uniInputRef = useRef(null);
 
-  // Single patient 5-view folder handler
-  const handleSingleFolderSelect = (e) => {
-    const files = Array.from(e.target.files || []).filter((f) => !f.name.startsWith('.'));
-    if (!files.length) return;
+  const backendUrl = process.env.NEXT_PUBLIC_ECHO_AI_URL || 'http://localhost:8000/analyze-study';
 
-    const relPath = files[0].webkitRelativePath || '';
-    const folderName = relPath.split('/')[0] || 'PATIENT-001';
-    setSingleStudyId(folderName);
-    setErrorMsg('');
+  // Helper: Filter 40+ mixed echo study clips into the 5 target 2D B-mode views (PLAX, PSAX, A4C, A2C, A3C)
+  const filterStudyFiles = (fileList) => {
+    const matched = {};
+    const candidates = [];
+    let skippedDopplerCount = 0;
 
-    const mapped = { PLAX: null, PSAX: null, A4C: null, A2C: null, A3C: null };
-    const unassigned = [];
-
-    for (const file of files) {
-      const detected = detectViewFromFilename(file.name);
-      if (detected && !mapped[detected]) {
-        mapped[detected] = file;
-      } else {
-        unassigned.push(file);
+    for (const file of fileList) {
+      const { status, view } = classifyClipFilename(file.name);
+      if (status === 'skip') {
+        skippedDopplerCount += 1;
+        continue;
       }
-    }
-
-    for (const v of REQUIRED_VIEWS) {
-      if (!mapped[v] && unassigned.length > 0) {
-        mapped[v] = unassigned.shift();
-      }
-    }
-
-    setSingleFiles(mapped);
-    e.target.value = '';
-  };
-
-  // Multi-folder batch evaluation handler
-  const handleMultiFolderSelect = (e) => {
-    const files = Array.from(e.target.files || []).filter((f) => !f.name.startsWith('.'));
-    if (!files.length) return;
-    setErrorMsg('');
-
-    const grouped = new Map();
-
-    for (const file of files) {
-      const parts = (file.webkitRelativePath || file.name).split('/');
-      const folderName = parts.length >= 2 ? parts[parts.length - 2] : 'ROOT_STUDY';
-
-      if (!grouped.has(folderName)) {
-        grouped.set(folderName, {
-          studyId: folderName,
-          views: { PLAX: null, PSAX: null, A4C: null, A2C: null, A3C: null },
-          unassigned: [],
-          status: 'queued',
-          result: null,
-          error: '',
-        });
-      }
-
-      const entry = grouped.get(folderName);
-      const detected = detectViewFromFilename(file.name);
-      if (detected && !entry.views[detected]) {
-        entry.views[detected] = file;
-      } else {
-        entry.unassigned.push(file);
-      }
-    }
-
-    const parsedStudies = Array.from(grouped.values()).map((study) => {
-      for (const v of REQUIRED_VIEWS) {
-        if (!study.views[v] && study.unassigned.length > 0) {
-          study.views[v] = study.unassigned.shift();
+      if (status === 'matched' && view) {
+        if (!matched[view] || file.size > matched[view].size) {
+          matched[view] = file;
         }
+      } else if (status === 'candidate_2d') {
+        candidates.push(file);
       }
-      const viewCount = REQUIRED_VIEWS.filter((v) => study.views[v] !== null).length;
-      return { ...study, viewCount };
-    });
+    }
 
-    setBatchQueue((prev) => [...prev, ...parsedStudies]);
-    e.target.value = '';
+    // If filenames are generic (e.g., IM_0001.dcm..IM_0045.dcm in a raw machine export), pass up to 12 candidate 2D DICOMs so backend PanEcho view-classifier selects the 5 views
+    const unmatchedViews = STANDARD_VIEWS.filter((v) => !matched[v]);
+    const autoPool = unmatchedViews.length > 0 ? candidates.slice(0, 12) : [];
+
+    return {
+      matchedViews: matched,
+      autoCandidates: autoPool,
+      totalRawFiles: fileList.length,
+      skippedDopplerCount,
+    };
   };
 
-  // Echo AI Training folder ingestion handler
-  const handleTrainingFolderSelect = (e) => {
-    const files = Array.from(e.target.files || []).filter((f) => !f.name.startsWith('.'));
+  const handleMultiFolderUpload = (e) => {
+    const files = Array.from(e.target.files || []);
     if (!files.length) return;
 
-    const grouped = new Map();
-    for (const file of files) {
-      const parts = (file.webkitRelativePath || file.name).split('/');
-      const folderName = parts.length >= 2 ? parts[parts.length - 2] : 'TRAIN_STUDY';
-      const fullPath = parts.slice(0, -1).join('/');
-
-      if (!grouped.has(folderName)) {
-        const autoLabel = inferGroundTruthFromPath(fullPath);
-        const finalLabel =
-          trainingCohortLabel === 'Auto-Detect from Folder Name'
-            ? autoLabel
-            : trainingCohortLabel;
-        grouped.set(folderName, {
-          studyId: folderName,
-          label: finalLabel,
-          views: { PLAX: null, PSAX: null, A4C: null, A2C: null, A3C: null },
-          unassigned: [],
-        });
-      }
-
-      const entry = grouped.get(folderName);
-      const detected = detectViewFromFilename(file.name);
-      if (detected && !entry.views[detected]) {
-        entry.views[detected] = file;
-      } else {
-        entry.unassigned.push(file);
-      }
+    const groupedByPatient = {};
+    for (const f of files) {
+      const parts = (f.webkitRelativePath || f.name).split('/');
+      const folderName = parts.length >= 2 ? parts[parts.length - 2] : 'Patient_Study_01';
+      if (!groupedByPatient[folderName]) groupedByPatient[folderName] = [];
+      groupedByPatient[folderName].push(f);
     }
 
-    const parsed = Array.from(grouped.values()).map((s) => {
-      for (const v of REQUIRED_VIEWS) {
-        if (!s.views[v] && s.unassigned.length > 0) s.views[v] = s.unassigned.shift();
-      }
-      return {
-        ...s,
-        viewCount: REQUIRED_VIEWS.filter((v) => s.views[v] !== null).length,
-      };
-    });
+    const parsed = Object.entries(groupedByPatient).map(([patientId, pFiles]) => ({
+      patientId,
+      ...filterStudyFiles(pFiles),
+    }));
 
-    setTrainingCohort((prev) => [...prev, ...parsed]);
-    e.target.value = '';
+    setBatchStudies(parsed);
+    setBatchResults({});
   };
 
-  const analyzeOneStudy = async (studyIdLabel, viewMap) => {
-    const entries = REQUIRED_VIEWS.map((v) => [v, viewMap[v]]).filter(([, f]) => f !== null);
-    if (entries.length === 0) {
-      throw new Error(`Please attach at least 1 view cine loop for ${studyIdLabel} before running evaluation.`);
-    }
+  const handleSingleFolderUpload = (e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    const firstPath = files[0].webkitRelativePath || files[0].name;
+    const parts = firstPath.split('/');
+    const folderName = parts.length >= 2 ? parts[parts.length - 2] : 'Single_Patient_Study';
 
+    setSingleStudy({
+      patientId: folderName,
+      ...filterStudyFiles(files),
+    });
+    setSingleResult(null);
+  };
+
+  const evaluateStudy = async (study) => {
     const formData = new FormData();
-    for (const [viewKey, file] of entries) {
+    Object.entries(study.matchedViews).forEach(([viewName, file]) => {
       formData.append('files', file);
-      formData.append('views', viewKey);
-    }
+      formData.append('views', viewName);
+    });
+    (study.autoCandidates || []).forEach((file) => {
+      formData.append('files', file);
+      formData.append('views', 'AUTO');
+    });
 
-    const res = await fetch(BACKEND_URL, { method: 'POST', body: formData });
-    if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`AI Backend Error (${res.status}): ${txt}`);
-    }
+    const res = await fetch(backendUrl, { method: 'POST', body: formData });
+    if (!res.ok) throw new Error(`Inference server error (${res.status})`);
     return await res.json();
   };
 
-  const handleRunSingleStudy = async () => {
-    setIsRunning(true);
-    setErrorMsg('');
-    setProgressText(`Evaluating ${singleStudyId}...`);
-    try {
-      const result = await analyzeOneStudy(singleStudyId, singleFiles);
-      const record = {
-        studyId: singleStudyId,
-        views: singleFiles,
-        viewCount: REQUIRED_VIEWS.filter((v) => singleFiles[v] !== null).length,
-        status: 'done',
-        result,
-        error: '',
-      };
-      setSelectedStudyResult(record);
-      setBatchQueue((prev) => [record, ...prev.filter((p) => p.studyId !== singleStudyId)]);
-      setProgressText(`Completed ${singleStudyId}.`);
-    } catch (err) {
-      setErrorMsg(err.message);
-      setProgressText('');
-    } finally {
-      setIsRunning(false);
-    }
-  };
-
-  const handleRunBatchQueue = async () => {
-    const pending = batchQueue.filter((item) => item.status !== 'done');
-    if (!pending.length) return;
-
-    setIsRunning(true);
-    setErrorMsg('');
-
-    for (let i = 0; i < pending.length; i++) {
-      const item = pending[i];
-      setProgressText(`Evaluating folder ${i + 1} of ${pending.length}: ${item.studyId}...`);
-      setBatchQueue((prev) =>
-        prev.map((q) => (q.studyId === item.studyId ? { ...q, status: 'processing', error: '' } : q))
-      );
-
+  const runMultiAssess = async () => {
+    if (!batchStudies.length) return;
+    setIsBatchRunning(true);
+    const out = {};
+    for (const study of batchStudies) {
       try {
-        const result = await analyzeOneStudy(item.studyId, item.views);
-        const updatedItem = { ...item, status: 'done', result, error: '' };
-        setBatchQueue((prev) => prev.map((q) => (q.studyId === item.studyId ? updatedItem : q)));
-        if (i === 0) setSelectedStudyResult(updatedItem);
+        out[study.patientId] = await evaluateStudy(study);
+        setBatchResults({ ...out });
       } catch (err) {
-        setBatchQueue((prev) =>
-          prev.map((q) => (q.studyId === item.studyId ? { ...q, status: 'error', error: err.message } : q))
-        );
+        out[study.patientId] = { error: err.message };
+        setBatchResults({ ...out });
       }
     }
-
-    setProgressText(`Evaluation complete (${pending.length} patient folders processed).`);
-    setIsRunning(false);
+    setIsBatchRunning(false);
   };
 
-  const handleExportResultsCSV = () => {
-    const completed = batchQueue.filter((q) => q.status === 'done' && q.result);
-    if (!completed.length) return;
-
-    const headers = [
-      'study_id',
-      'predicted_lvdd_grade',
-      'predicted_lap_status',
-      'dd_probability',
-      'la_dilation_probability',
-      'estimated_2d_lvef_pct',
-      'views_evaluated',
-      'a4c_recoil_slope',
-      'a4c_emptying_fraction_pct',
-      'clinical_justification',
-    ];
-
-    const rows = completed.map((item) => {
-      const r = item.result;
-      const a4c = r.views?.A4C?.biomarkers || {};
-      const values = [
-        item.studyId,
-        r.lvdd_grade,
-        r.lap_status,
-        r.diastolic_dysfunction_score,
-        r.la_dilation_score,
-        r.estimated_lvef ?? '',
-        Object.keys(r.views || {}).join('+'),
-        a4c.recoil_slope ?? '',
-        a4c.emptying_fraction ?? '',
-        r.justification,
-      ];
-      return values.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',');
-    });
-
-    const blob = new Blob([[headers.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `EDF_AI_Evaluation_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+  const runUniAssess = async () => {
+    if (!singleStudy) return;
+    setIsSingleRunning(true);
+    try {
+      const data = await evaluateStudy(singleStudy);
+      setSingleResult(data);
+    } catch (err) {
+      setSingleResult({ error: err.message });
+    }
+    setIsSingleRunning(false);
   };
 
-  const handleExportTrainingManifestCSV = () => {
-    if (!trainingCohort.length) return;
-    const headers = ['study_id', 'ground_truth_label', 'plax_file', 'psax_file', 'a4c_file', 'a2c_file', 'a3c_file', 'view_count'];
-    const rows = trainingCohort.map((s) =>
-      [
-        s.studyId,
-        s.label,
-        s.views.PLAX?.name || '',
-        s.views.PSAX?.name || '',
-        s.views.A4C?.name || '',
-        s.views.A2C?.name || '',
-        s.views.A3C?.name || '',
-        s.viewCount,
-      ]
-        .map((v) => `"${String(v).replace(/"/g, '""')}"`)
-        .join(',')
+  const renderDiagnosticReport = (report, titleLabel) => {
+    if (!report) return null;
+    if (report.error) {
+      return (
+        <div style={{ marginTop: 18, padding: 16, borderRadius: 10, backgroundColor: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b' }}>
+          <strong>Evaluation Error ({titleLabel}):</strong> {report.error}
+        </div>
+      );
+    }
+
+    const scores = report.ai_evaluation_scores || {};
+    const evalCount = scores.evaluated_parameters_count ?? 0;
+    const totalCount = scores.total_parameters_count ?? 12;
+    const ingest = report.study_ingestion_summary;
+
+    return (
+      <div style={{ marginTop: 22, backgroundColor: '#ffffff', borderRadius: 12, border: '1px solid #e2e8f0', padding: 20, boxShadow: '0 1px 3px rgba(0,0,0,0.05)' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, borderBottom: '1px solid #e2e8f0', paddingBottom: 14 }}>
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 700, color: '#0284c7', textTransform: 'uppercase' }}>Diagnostic Output • {titleLabel}</div>
+            <h3 style={{ margin: '4px 0 0 0', fontSize: 18, color: '#0f172a' }}>Doppler-Free 2D B-Mode Diastolic Evaluation Report</h3>
+          </div>
+          {ingest && (
+            <div style={{ fontSize: 12, backgroundColor: '#f1f5f9', padding: '6px 12px', borderRadius: 8, color: '#334155' }}>
+              Ingested <strong>{ingest.total_clips_uploaded}</strong> clips → Selected <strong>{ingest.standard_2d_views_selected}/5</strong> Standard 2D Views (Filtered out <strong>{ingest.filtered_out_clips_count}</strong> Doppler/M-Mode/extra clips)
+            </div>
+          )}
+        </div>
+
+        {/* Top Summary Cards (Item 9 Renames & Denominator-Based Confidence) */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: 14, marginTop: 16 }}>
+          <div style={{ padding: 14, borderRadius: 10, backgroundColor: '#f0f9ff', border: '1px solid #bae6fd' }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#0369a1' }}>AI LVDFA (LEFT VENTRICULAR DIASTOLIC FUNCTION ASSESMENT)</div>
+            <div style={{ fontSize: 22, fontWeight: 800, color: '#0f172a', marginTop: 6 }}>{report.lvdd_grade}</div>
+            <div style={{ fontSize: 12, color: '#475569', marginTop: 4 }}>DD Probability: {report.diastolic_dysfunction_score}</div>
+          </div>
+
+          <div style={{ padding: 14, borderRadius: 10, backgroundColor: '#f8fafc', border: '1px solid #cbd5e1' }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#334155' }}>AI LAP ASSESSMENT</div>
+            <div style={{ fontSize: 22, fontWeight: 800, color: '#0f172a', marginTop: 6 }}>{report.lap_status}</div>
+            <div style={{ fontSize: 12, color: '#475569', marginTop: 4 }}>LA Remodeling Score: {report.la_dilation_score}</div>
+          </div>
+
+          <div style={{ padding: 14, borderRadius: 10, backgroundColor: '#ecfdf5', border: '1px solid #a7f3d0' }}>
+            <div style={{ fontSize: 11, fontWeight: 700, color: '#047857' }}>ASSESSED PARAMETER CONFIDENCE (DENOMINATOR = {evalCount})</div>
+            <div style={{ fontSize: 22, fontWeight: 800, color: '#065f46', marginTop: 6 }}>
+              {scores.patient_confidence_pct}% <span style={{ fontSize: 14, fontWeight: 600 }}>({evalCount}/{evalCount} assessed)</span>
+            </div>
+            <div style={{ fontSize: 12, color: '#047857', marginTop: 4 }}>
+              Evaluated {evalCount} of {totalCount} non-Doppler parameters (denominator = {evalCount})
+            </div>
+          </div>
+        </div>
+
+        <div style={{ marginTop: 14, padding: 12, borderRadius: 8, backgroundColor: '#f8fafc', border: '1px solid #e2e8f0', fontSize: 13, color: '#1e293b' }}>
+          <strong>Clinical Justification:</strong> {report.justification}
+        </div>
+
+        {/* 12-Parameter Non-Doppler Evaluation Matrix */}
+        <div style={{ marginTop: 18 }}>
+          <h4 style={{ margin: '0 0 10px 0', fontSize: 15, color: '#0f172a' }}>
+            Non-Doppler Parameter Quantification Matrix ({evalCount} Evaluated / {totalCount} Total — Denominator Used: {evalCount})
+          </h4>
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+              <thead>
+                <tr style={{ backgroundColor: '#f1f5f9', textAlign: 'left', color: '#334155' }}>
+                  <th style={{ padding: '9px 10px', borderBottom: '1px solid #cbd5e1' }}>Parameter</th>
+                  <th style={{ padding: '9px 10px', borderBottom: '1px solid #cbd5e1' }}>Target View</th>
+                  <th style={{ padding: '9px 10px', borderBottom: '1px solid #cbd5e1' }}>Status</th>
+                  <th style={{ padding: '9px 10px', borderBottom: '1px solid #cbd5e1' }}>Derived Value</th>
+                  <th style={{ padding: '9px 10px', borderBottom: '1px solid #cbd5e1' }}>Normal Cutoff</th>
+                  <th style={{ padding: '9px 10px', borderBottom: '1px solid #cbd5e1' }}>Derivation / DICOM Audit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(report.non_doppler_report || []).map((row, idx) => (
+                  <tr key={idx} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                    <td style={{ padding: '8px 10px', fontWeight: 600 }}>{row.parameter}</td>
+                    <td style={{ padding: '8px 10px' }}>{row.view}</td>
+                    <td style={{ padding: '8px 10px' }}>
+                      <span
+                        style={{
+                          padding: '2px 8px',
+                          borderRadius: 999,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          backgroundColor: row.status === 'DERIVABLE' ? '#dcfce7' : '#f1f5f9',
+                          color: row.status === 'DERIVABLE' ? '#166534' : '#64748b',
+                        }}
+                      >
+                        {row.status}
+                      </span>
+                    </td>
+                    <td style={{ padding: '8px 10px', fontWeight: 600, color: '#0f172a' }}>{row.value}</td>
+                    <td style={{ padding: '8px 10px', color: '#475569' }}>{row.normal_range}</td>
+                    <td style={{ padding: '8px 10px', color: '#475569' }}>{row.reason}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     );
-    const blob = new Blob([[headers.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `EDF_AI_Training_Manifest_${new Date().toISOString().slice(0, 10)}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
   };
 
   return (
-    <div style={{ minHeight: '100vh', backgroundColor: '#f8fafc' }}>
-      {/* Top Navigation Bar */}
-      <header style={{ backgroundColor: '#0f172a', color: '#ffffff', padding: '14px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
+    <div style={{ minHeight: '100vh', backgroundColor: '#f1f5f9' }}>
+      {/* Top Dark Navigation Header */}
+      <header
+        style={{
+          backgroundColor: '#0b132b',
+          color: '#ffffff',
+          padding: '16px 28px',
+          display: 'flex',
+          flexWrap: 'wrap',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 16,
+        }}
+      >
         <div>
-          <div style={{ fontSize: '20px', fontWeight: '800', letterSpacing: '-0.02em' }}>
+          <div style={{ fontSize: 22, fontWeight: 800, letterSpacing: '-0.02em' }}>
             Echo Diastolic Function - AI <span style={{ color: '#38bdf8' }}>(EDF-AI)</span>
           </div>
-          <div style={{ fontSize: '12px', color: '#94a3b8' }}>
+          <div style={{ fontSize: 12.5, color: '#cbd5e1', marginTop: 2 }}>
             Doppler-Free 2D B-Mode Diastolic Dysfunction Grading &amp; LAP Estimation (PLAX • PSAX • A4C • A2C • A3C)
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+        {/* Navigation Tabs (Items 3 & 4 Renamed) */}
+        <nav style={{ display: 'flex', gap: 10 }}>
           <button
-            onClick={() => { setActiveTab('batch'); setErrorMsg(''); }}
-            style={{ padding: '8px 14px', borderRadius: '8px', border: 'none', backgroundColor: activeTab === 'batch' ? '#0284c7' : '#1e293b', color: '#ffffff', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+            onClick={() => setActiveNav('multi')}
+            style={{
+              padding: '9px 18px',
+              borderRadius: 8,
+              border: activeNav === 'multi' ? '1px solid #0284c7' : '1px solid #334155',
+              backgroundColor: activeNav === 'multi' ? '#0284c7' : '#1e293b',
+              color: '#ffffff',
+              fontWeight: 700,
+              fontSize: 13.5,
+              cursor: 'pointer',
+            }}
           >
-            Multi-Folder Batch (50+ Studies)
+            Multi-Assess
           </button>
+
           <button
-            onClick={() => { setActiveTab('single'); setErrorMsg(''); }}
-            style={{ padding: '8px 14px', borderRadius: '8px', border: 'none', backgroundColor: activeTab === 'single' ? '#0284c7' : '#1e293b', color: '#ffffff', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+            onClick={() => setActiveNav('uni')}
+            style={{
+              padding: '9px 18px',
+              borderRadius: 8,
+              border: activeNav === 'uni' ? '1px solid #0284c7' : '1px solid #334155',
+              backgroundColor: activeNav === 'uni' ? '#0284c7' : '#1e293b',
+              color: '#ffffff',
+              fontWeight: 700,
+              fontSize: 13.5,
+              cursor: 'pointer',
+            }}
           >
-            Single Patient Folder
+            Uni-Assess
           </button>
+
           <button
-            onClick={() => { setActiveTab('training'); setErrorMsg(''); }}
-            style={{ padding: '8px 14px', borderRadius: '8px', border: activeTab === 'training' ? 'none' : '1px solid #38bdf8', backgroundColor: activeTab === 'training' ? '#059669' : '#0f172a', color: '#ffffff', fontWeight: '700', fontSize: '13px', cursor: 'pointer' }}
+            onClick={() => setActiveNav('training')}
+            style={{
+              padding: '9px 18px',
+              borderRadius: 8,
+              border: activeNav === 'training' ? '1px solid #0284c7' : '1px solid #334155',
+              backgroundColor: activeNav === 'training' ? '#0284c7' : '#1e293b',
+              color: '#ffffff',
+              fontWeight: 700,
+              fontSize: 13.5,
+              cursor: 'pointer',
+            }}
           >
             Echo AI Training
           </button>
-        </div>
+        </nav>
       </header>
 
-      {/* Main Two-Column Workspace: Left Evaluation/Training + Right Dual Reference Side Banner */}
-      <div style={{ maxWidth: '1480px', margin: '0 auto', padding: '22px 20px 64px 20px', display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 410px', gap: '20px', alignItems: 'start' }}>
-        
-        {/* LEFT COLUMN: Evaluation & Training Tabs */}
+      {/* Main Two-Column Content Grid */}
+      <main style={{ maxWidth: 1480, margin: '24px auto', padding: '0 24px', display: 'grid', gridTemplateColumns: 'minmax(0, 1.85fr) minmax(360px, 1fr)', gap: 22, alignItems: 'start' }}>
+        {/* Left Primary Workspace */}
         <div>
-          {/* TAB 1: MULTI-FOLDER BATCH EVALUATION */}
-          {activeTab === 'batch' && (
-            <div style={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '22px', marginBottom: '20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '14px' }}>
-                <div>
-                  <h1 style={{ fontSize: '18.5px', fontWeight: '800', margin: 0 }}>Batch Multi-Folder Evaluation (50+ Patient Folders)</h1>
-                  <p style={{ fontSize: '12.5px', color: '#64748b', margin: '4px 0 0 0' }}>
-                    Select a parent directory containing patient subfolders. Each subfolder is automatically grouped and mapped to PLAX, PSAX, A4C, A2C, and A3C.
-                  </p>
-                </div>
-
-                {batchQueue.length > 0 && (
-                  <div style={{ display: 'flex', gap: '8px' }}>
-                    {batchQueue.some((q) => q.status === 'done') && (
-                      <button
-                        onClick={handleExportResultsCSV}
-                        style={{ padding: '7px 12px', borderRadius: '8px', border: 'none', backgroundColor: '#059669', color: '#ffffff', fontWeight: '700', fontSize: '12px', cursor: 'pointer' }}
-                      >
-                        Export Evaluation CSV
-                      </button>
-                    )}
-                    <button
-                      onClick={() => { setBatchQueue([]); setSelectedStudyResult(null); setErrorMsg(''); }}
-                      style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', backgroundColor: '#ffffff', color: '#475569', fontWeight: '600', fontSize: '12px', cursor: 'pointer' }}
-                    >
-                      Clear Queue
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div
-                onClick={() => multiFolderInputRef.current?.click()}
-                style={{ border: '2px dashed #0284c7', backgroundColor: '#f0f9ff', borderRadius: '14px', padding: '26px', textAlign: 'center', cursor: 'pointer' }}
-              >
-                <div style={{ fontSize: '15.5px', fontWeight: '800', color: '#0369a1' }}>
-                  + Select Parent Directory Containing Patient Subfolders
-                </div>
-                <div style={{ fontSize: '12px', color: '#475569', marginTop: '4px' }}>
-                  Supports uploading 50+ patient folders in one click • Auto-matches PLAX, PSAX, A4C, A2C, A3C files per folder
-                </div>
-                <input
-                  ref={multiFolderInputRef}
-                  type="file"
-                  webkitdirectory="true"
-                  directory="true"
-                  multiple
-                  onChange={handleMultiFolderSelect}
-                  style={{ display: 'none' }}
-                />
-              </div>
-
-              {batchQueue.length > 0 && (
-                <>
-                  <div style={{ marginTop: '16px', maxHeight: '320px', overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: '12px' }}>
-                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px' }}>
-                      <thead style={{ backgroundColor: '#f8fafc', position: 'sticky', top: 0 }}>
-                        <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-                          <th style={{ padding: '10px 12px' }}>Patient Folder</th>
-                          <th style={{ padding: '10px 12px' }}>Detected Views</th>
-                          <th style={{ padding: '10px 12px' }}>AI LVDD Grade</th>
-                          <th style={{ padding: '10px 12px' }}>AI LAP Status</th>
-                          <th style={{ padding: '10px 12px' }}>Status</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {batchQueue.map((item) => (
-                          <tr
-                            key={item.studyId}
-                            onClick={() => item.result && setSelectedStudyResult(item)}
-                            style={{ borderBottom: '1px solid #f1f5f9', cursor: item.result ? 'pointer' : 'default', backgroundColor: selectedStudyResult?.studyId === item.studyId ? '#f0f9ff' : '#ffffff' }}
-                          >
-                            <td style={{ padding: '10px 12px', fontWeight: '700' }}>{item.studyId}</td>
-                            <td style={{ padding: '10px 12px', color: '#475569' }}>
-                              {REQUIRED_VIEWS.filter((v) => item.views[v]).join(', ') || 'None'} ({item.viewCount}/5)
-                            </td>
-                            <td style={{ padding: '10px 12px', fontWeight: '800', color: '#065f46' }}>
-                              {item.result?.lvdd_grade || '—'}
-                            </td>
-                            <td style={{ padding: '10px 12px', fontWeight: '700', color: item.result?.lap_status?.includes('Increased') ? '#b91c1c' : '#0369a1' }}>
-                              {item.result?.lap_status || '—'}
-                            </td>
-                            <td style={{ padding: '10px 12px', fontSize: '12px' }}>
-                              {item.status === 'done' && <span style={{ color: '#059669', fontWeight: '700' }}>Done (Click to inspect)</span>}
-                              {item.status === 'processing' && <span style={{ color: '#0284c7', fontWeight: '700' }}>Analyzing...</span>}
-                              {item.status === 'queued' && <span style={{ color: '#64748b' }}>Queued</span>}
-                              {item.status === 'error' && <span style={{ color: '#dc2626' }}>{item.error}</span>}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  <button
-                    onClick={handleRunBatchQueue}
-                    disabled={isRunning || !batchQueue.some((q) => q.status !== 'done')}
-                    style={{ width: '100%', marginTop: '14px', padding: '14px', borderRadius: '10px', border: 'none', backgroundColor: isRunning ? '#94a3b8' : '#0284c7', color: '#ffffff', fontWeight: '800', fontSize: '14.5px', cursor: isRunning ? 'not-allowed' : 'pointer' }}
-                  >
-                    {isRunning ? progressText : `Run EDF-AI Grading + LAP Evaluation on All ${batchQueue.filter((q) => q.status !== 'done').length} Queued Folders`}
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-
-          {/* TAB 2: SINGLE PATIENT FOLDER */}
-          {activeTab === 'single' && (
-            <div style={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '22px', marginBottom: '20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '16px' }}>
-                <div>
-                  <h1 style={{ fontSize: '18.5px', fontWeight: '800', margin: 0 }}>Single Patient Folder Upload (5 Standard Views)</h1>
-                  <p style={{ fontSize: '12.5px', color: '#64748b', margin: '3px 0 0 0' }}>
-                    Upload a 5-view patient folder or assign PLAX, PSAX, A4C, A2C, and A3C clips individually
-                  </p>
-                </div>
-                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-                  <button
-                    type="button"
-                    onClick={() => singleFolderInputRef.current?.click()}
-                    style={{ padding: '8px 13px', borderRadius: '8px', border: '1px solid #0284c7', backgroundColor: '#f0f9ff', color: '#0369a1', fontWeight: '700', fontSize: '12.5px', cursor: 'pointer' }}
-                  >
-                    Upload 5-View Folder
-                  </button>
-                  <input
-                    ref={singleFolderInputRef}
-                    type="file"
-                    webkitdirectory="true"
-                    directory="true"
-                    multiple
-                    onChange={handleSingleFolderSelect}
-                    style={{ display: 'none' }}
-                  />
-                  <input
-                    type="text"
-                    value={singleStudyId}
-                    onChange={(e) => setSingleStudyId(e.target.value)}
-                    style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '13px', fontWeight: '700', width: '130px' }}
-                  />
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(165px, 1fr))', gap: '10px' }}>
-                {REQUIRED_VIEWS.map((viewKey) => {
-                  const file = singleFiles[viewKey];
-                  return (
-                    <label
-                      key={viewKey}
-                      style={{ border: file ? '2px solid #0284c7' : '1.5px dashed #cbd5e1', backgroundColor: file ? '#f0f9ff' : '#f8fafc', borderRadius: '12px', padding: '12px', cursor: 'pointer' }}
-                    >
-                      <div style={{ fontWeight: '800', fontSize: '13.5px' }}>{viewKey}</div>
-                      <div style={{ fontSize: '11.5px', color: file ? '#0369a1' : '#64748b', marginTop: '5px', wordBreak: 'break-all' }}>
-                        {file ? `✓ ${file.name}` : '+ Select clip'}
-                      </div>
-                      <input
-                        type="file"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (f) {
-                            setErrorMsg('');
-                            setSingleFiles((prev) => ({ ...prev, [viewKey]: f }));
-                          }
-                        }}
-                        style={{ display: 'none' }}
-                      />
-                    </label>
-                  );
-                })}
-              </div>
-
-              <button
-                onClick={handleRunSingleStudy}
-                disabled={isRunning}
-                style={{ width: '100%', marginTop: '14px', padding: '14px', borderRadius: '10px', border: 'none', backgroundColor: isRunning ? '#94a3b8' : '#0284c7', color: '#ffffff', fontWeight: '800', fontSize: '14.5px', cursor: isRunning ? 'not-allowed' : 'pointer' }}
-              >
-                {isRunning ? progressText : 'Evaluate LVDD Grade + LAP Status'}
-              </button>
-            </div>
-          )}
-
-          {/* TAB 3: ECHO AI TRAINING (Labeled Cohort Builder & Training Split Manager) */}
-          {activeTab === 'training' && (
-            <div style={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '16px', padding: '22px', marginBottom: '20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', marginBottom: '16px' }}>
-                <div>
-                  <h1 style={{ fontSize: '18.5px', fontWeight: '800', margin: 0 }}>Echo AI Training — Discovery Cohort Dataset Builder</h1>
-                  <p style={{ fontSize: '12.5px', color: '#64748b', margin: '4px 0 0 0' }}>
-                    Ingest labeled 5-view patient folders (e.g., 200 Grade I, 200 Grade II, 200 Grade III; 70% Discovery Split N=431) to prepare fine-tuning manifests.
-                  </p>
-                </div>
-
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <label style={{ fontSize: '12px', fontWeight: '700', color: '#334155' }}>Cohort Class Label:</label>
-                  <select
-                    value={trainingCohortLabel}
-                    onChange={(e) => setTrainingCohortLabel(e.target.value)}
-                    style={{ padding: '7px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '12.5px', fontWeight: '700' }}
-                  >
-                    <option value="Auto-Detect from Folder Name">Auto-Detect from Folder Name</option>
-                    <option value="Normal">Normal</option>
-                    <option value="Grade I">Grade I</option>
-                    <option value="Grade II">Grade II</option>
-                    <option value="Grade III">Grade III</option>
-                  </select>
-                </div>
-              </div>
-
-              <div
-                onClick={() => trainingFolderInputRef.current?.click()}
-                style={{ border: '2px dashed #059669', backgroundColor: '#ecfdf5', borderRadius: '14px', padding: '24px', textAlign: 'center', cursor: 'pointer' }}
-              >
-                <div style={{ fontSize: '15.5px', fontWeight: '800', color: '#065f46' }}>
-                  + Add Labeled Patient Folders to Echo AI Training Set
-                </div>
-                <div style={{ fontSize: '12px', color: '#047857', marginTop: '4px' }}>
-                  Automatically verifies 5-view completeness (PLAX, PSAX, A4C, A2C, A3C) and assigns ground-truth LVDD class labels
-                </div>
-                <input
-                  ref={trainingFolderInputRef}
-                  type="file"
-                  webkitdirectory="true"
-                  directory="true"
-                  multiple
-                  onChange={handleTrainingFolderSelect}
-                  style={{ display: 'none' }}
-                />
-              </div>
-
-              {trainingCohort.length > 0 && (
-                <>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginTop: '14px', padding: '10px 14px', backgroundColor: '#f8fafc', borderRadius: '10px', border: '1px solid #e2e8f0', fontSize: '12.5px' }}>
-                    <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap' }}>
-                      <span><strong>Total Folders:</strong> {trainingCohort.length}</span>
-                      <span><strong>Normal:</strong> {trainingCohort.filter((s) => s.label === 'Normal').length}</span>
-                      <span><strong>Grade I:</strong> {trainingCohort.filter((s) => s.label === 'Grade I').length}</span>
-                      <span><strong>Grade II:</strong> {trainingCohort.filter((s) => s.label === 'Grade II').length}</span>
-                      <span><strong>Grade III:</strong> {trainingCohort.filter((s) => s.label === 'Grade III').length}</span>
-                    </div>
-                    <div style={{ display: 'flex', gap: '8px' }}>
-                      <button
-                        onClick={handleExportTrainingManifestCSV}
-                        style={{ padding: '6px 12px', borderRadius: '8px', border: 'none', backgroundColor: '#059669', color: '#ffffff', fontWeight: '700', fontSize: '12px', cursor: 'pointer' }}
-                      >
-                        Export Training Manifest CSV
-                      </button>
-                      <button
-                        onClick={() => setTrainingCohort([])}
-                        style={{ padding: '6px 10px', borderRadius: '8px', border: '1px solid #cbd5e1', backgroundColor: '#ffffff', color: '#475569', fontSize: '12px', cursor: 'pointer' }}
-                      >
-                        Clear
-                      </button>
-                    </div>
-                  </div>
-
-                  <div style={{ marginTop: '12px', maxHeight: '300px', overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: '12px' }}>
-                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px' }}>
-                      <thead style={{ backgroundColor: '#f8fafc', position: 'sticky', top: 0 }}>
-                        <tr style={{ textAlign: 'left', borderBottom: '1px solid #e2e8f0' }}>
-                          <th style={{ padding: '9px 12px' }}>Study Folder</th>
-                          <th style={{ padding: '9px 12px' }}>Assigned Class</th>
-                          <th style={{ padding: '9px 12px' }}>5-View Completeness</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {trainingCohort.map((s) => (
-                          <tr key={s.studyId} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                            <td style={{ padding: '9px 12px', fontWeight: '700' }}>{s.studyId}</td>
-                            <td style={{ padding: '9px 12px' }}>
-                              <select
-                                value={s.label}
-                                onChange={(e) => {
-                                  const val = e.target.value;
-                                  setTrainingCohort((prev) => prev.map((x) => (x.studyId === s.studyId ? { ...x, label: val } : x)));
-                                }}
-                                style={{ padding: '4px 8px', borderRadius: '6px', border: '1px solid #cbd5e1', fontSize: '12px', fontWeight: '700' }}
-                              >
-                                <option value="Unlabeled">Unlabeled</option>
-                                <option value="Normal">Normal</option>
-                                <option value="Grade I">Grade I</option>
-                                <option value="Grade II">Grade II</option>
-                                <option value="Grade III">Grade III</option>
-                              </select>
-                            </td>
-                            <td style={{ padding: '9px 12px', color: s.viewCount === 5 ? '#059669' : '#d97706', fontWeight: '700' }}>
-                              {REQUIRED_VIEWS.filter((v) => s.views[v]).join(', ')} ({s.viewCount}/5)
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-
-          {errorMsg && (
-            <div style={{ backgroundColor: '#fef2f2', border: '1px solid #fecaca', color: '#b91c1c', padding: '12px 16px', borderRadius: '10px', marginBottom: '16px', fontSize: '13px', fontWeight: '600' }}>
-              {errorMsg}
-            </div>
-          )}
-
-          {/* STUDY OUTPUT REPORT PANEL */}
-          {selectedStudyResult?.result && activeTab !== 'training' && (
-            <div style={{ backgroundColor: '#ffffff', border: '2px solid #10b981', borderRadius: '16px', padding: '20px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '10px' }}>
-                <div>
-                  <span style={{ fontSize: '11px', fontWeight: '800', color: '#065f46', textTransform: 'uppercase' }}>
-                    EDF-AI Study Report: {selectedStudyResult.studyId}
-                  </span>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginTop: '4px' }}>
-                    <span style={{ fontSize: '26px', fontWeight: '900', color: '#065f46' }}>
-                      {selectedStudyResult.result.lvdd_grade}
-                    </span>
-                    <span style={{ backgroundColor: selectedStudyResult.result.lap_status?.includes('Increased') ? '#fee2e2' : '#dcfce7', color: selectedStudyResult.result.lap_status?.includes('Increased') ? '#991b1b' : '#166534', padding: '4px 12px', borderRadius: '999px', fontSize: '12.5px', fontWeight: '800' }}>
-                      LAP: {selectedStudyResult.result.lap_status}
-                    </span>
-                  </div>
-                </div>
-
-                <div style={{ backgroundColor: '#f0fdf4', border: '1px solid #bbf7d0', padding: '8px 12px', borderRadius: '10px', fontSize: '12px', fontWeight: '700', color: '#166534' }}>
-                  DD Prob: {selectedStudyResult.result.diastolic_dysfunction_score} | LA Dilation Prob: {selectedStudyResult.result.la_dilation_score}
-                  {selectedStudyResult.result.estimated_lvef !== null && selectedStudyResult.result.estimated_lvef !== undefined
-                    ? ` | 2D LVEF: ${selectedStudyResult.result.estimated_lvef}%`
-                    : ''}
-                </div>
-              </div>
-
-              <p style={{ fontSize: '13px', color: '#334155', margin: '0 0 14px 0', lineHeight: '1.5' }}>
-                {selectedStudyResult.result.justification}
+          {/* MULTI-ASSESS TAB (Items 5 & 7 Renamed + Kept Exact Subtext Line) */}
+          {activeNav === 'multi' && (
+            <section style={{ backgroundColor: '#ffffff', borderRadius: 14, border: '1px solid #e2e8f0', padding: 24, boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
+              <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800, color: '#0f172a' }}>
+                Echo Diastolic Function - AI (EDF-AI) - Multi-Assess
+              </h2>
+              <p style={{ margin: '6px 0 18px 0', fontSize: 13.5, color: '#475569' }}>
+                Select a parent directory containing patient subfolders (including full 40+ clip echo studies). Each subfolder automatically filters out Doppler/M-mode clips and maps only PLAX, PSAX, A4C, A2C, and A3C.
               </p>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: '10px' }}>
-                {Object.entries(selectedStudyResult.result.views || {}).map(([vName, vData]) => (
-                  <div key={vName} style={{ backgroundColor: '#f8fafc', borderRadius: '12px', padding: '10px', border: '1px solid #e2e8f0' }}>
-                    <div style={{ fontWeight: '800', fontSize: '12.5px', marginBottom: '6px' }}>
-                      {vName} ({vData.frames} frames)
-                    </div>
-                    {vData.preview_jpeg && (
-                      <img src={vData.preview_jpeg} alt={vName} style={{ width: '100%', borderRadius: '8px', marginBottom: '6px' }} />
-                    )}
-                    <div style={{ fontSize: '11.5px', color: '#334155', lineHeight: '1.45' }}>
-                      <div><strong>Early Diastolic Recoil:</strong> {vData.biomarkers?.recoil_slope} px/fr</div>
-                      <div><strong>Emptying Fraction:</strong> {vData.biomarkers?.emptying_fraction}%</div>
-                    </div>
-                  </div>
-                ))}
+              <input
+                ref={multiInputRef}
+                type="file"
+                webkitdirectory="true"
+                directory="true"
+                multiple
+                onChange={handleMultiFolderUpload}
+                style={{ display: 'none' }}
+              />
+
+              <div
+                onClick={() => multiInputRef.current?.click()}
+                style={{
+                  border: '2px dashed #38bdf8',
+                  backgroundColor: '#f0f9ff',
+                  borderRadius: 12,
+                  padding: '38px 20px',
+                  textAlign: 'center',
+                  cursor: 'pointer',
+                }}
+              >
+                <div style={{ fontSize: 16.5, fontWeight: 700, color: '#0284c7' }}>
+                  Tap to Upload Folder
+                </div>
+                <div style={{ fontSize: 12.5, color: '#475569', marginTop: 6 }}>
+                  Supports uploading 50+ patient folders in one click • Auto-matches PLAX, PSAX, A4C, A2C, A3C files per folder
+                </div>
               </div>
-            </div>
+
+              {batchStudies.length > 0 && (
+                <div style={{ marginTop: 20 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700, color: '#0f172a' }}>
+                      Detected Patient Study Folders: {batchStudies.length}
+                    </div>
+                    <button
+                      onClick={runMultiAssess}
+                      disabled={isBatchRunning}
+                      style={{
+                        padding: '10px 20px',
+                        borderRadius: 8,
+                        border: 'none',
+                        backgroundColor: isBatchRunning ? '#94a3b8' : '#0284c7',
+                        color: '#ffffff',
+                        fontWeight: 700,
+                        cursor: isBatchRunning ? 'not-allowed' : 'pointer',
+                      }}
+                    >
+                      {isBatchRunning ? 'Evaluating Batch Studies...' : `Run Multi-Assess (${batchStudies.length} Studies)`}
+                    </button>
+                  </div>
+
+                  {batchStudies.map((st) => (
+                    <div key={st.patientId} style={{ padding: 14, borderRadius: 10, border: '1px solid #e2e8f0', marginBottom: 10, backgroundColor: '#f8fafc' }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8 }}>
+                        <strong>{st.patientId}</strong>
+                        <span style={{ fontSize: 12.5, color: '#475569' }}>
+                          Total Clips: <strong>{st.totalRawFiles}</strong> • Matched 2D Views: <strong>{Object.keys(st.matchedViews).join(', ') || 'Auto-Detecting 2D DICOMs'}</strong> • Doppler/M-Mode Filtered: <strong>{st.skippedDopplerCount}</strong>
+                        </span>
+                      </div>
+                      {batchResults[st.patientId] && renderDiagnosticReport(batchResults[st.patientId], st.patientId)}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* UNI-ASSESS TAB (Items 6 & 7 Renamed + 40+ Clip Full Echo Filtering) */}
+          {activeNav === 'uni' && (
+            <section style={{ backgroundColor: '#ffffff', borderRadius: 14, border: '1px solid #e2e8f0', padding: 24, boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
+              <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800, color: '#0f172a' }}>
+                Echo Diastolic Function - AI (EDF-AI) - Uni-Assess
+              </h2>
+              <p style={{ margin: '6px 0 18px 0', fontSize: 13.5, color: '#475569' }}>
+                Upload a single patient folder (either 5 standard views or a complete 40+ clip echocardiography folder containing Doppler, M-mode, and 2D cine loops). Only the 5 standard 2D views (PLAX, PSAX, A4C, A2C, A3C) are extracted and evaluated.
+              </p>
+
+              <input
+                ref={uniInputRef}
+                type="file"
+                webkitdirectory="true"
+                directory="true"
+                multiple
+                onChange={handleSingleFolderUpload}
+                style={{ display: 'none' }}
+              />
+
+              <div
+                onClick={() => uniInputRef.current?.click()}
+                style={{
+                  border: '2px dashed #38bdf8',
+                  backgroundColor: '#f0f9ff',
+                  borderRadius: 12,
+                  padding: '38px 20px',
+                  textAlign: 'center',
+                  cursor: 'pointer',
+                }}
+              >
+                <div style={{ fontSize: 16.5, fontWeight: 700, color: '#0284c7' }}>
+                  Tap to Upload Folder
+                </div>
+                <div style={{ fontSize: 12.5, color: '#475569', marginTop: 6 }}>
+                  Supports full 40+ clip echo folders or 5-view folders • Automatically filters out Doppler &amp; M-mode and evaluates PLAX, PSAX, A4C, A2C, A3C
+                </div>
+              </div>
+
+              {singleStudy && (
+                <div style={{ marginTop: 20, padding: 16, borderRadius: 10, border: '1px solid #cbd5e1', backgroundColor: '#f8fafc' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+                    <div>
+                      <div style={{ fontSize: 15, fontWeight: 700, color: '#0f172a' }}>Patient Folder: {singleStudy.patientId}</div>
+                      <div style={{ fontSize: 12.5, color: '#475569', marginTop: 4 }}>
+                        Total Files Scanned: <strong>{singleStudy.totalRawFiles}</strong> • Doppler/M-Mode Excluded: <strong>{singleStudy.skippedDopplerCount}</strong> • Direct 2D Views Matched: <strong>{Object.keys(singleStudy.matchedViews).join(', ') || 'Auto-View Routing Active'}</strong>
+                      </div>
+                    </div>
+
+                    <button
+                      onClick={runUniAssess}
+                      disabled={isSingleRunning}
+                      style={{
+                        padding: '10px 20px',
+                        borderRadius: 8,
+                        border: 'none',
+                        backgroundColor: isSingleRunning ? '#94a3b8' : '#0284c7',
+                        color: '#ffffff',
+                        fontWeight: 700,
+                        cursor: isSingleRunning ? 'not-allowed' : 'pointer',
+                      }}
+                    >
+                      {isSingleRunning ? 'Evaluating 5 Standard Views...' : 'Run Uni-Assess'}
+                    </button>
+                  </div>
+
+                  {singleResult && renderDiagnosticReport(singleResult, singleStudy.patientId)}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* ECHO AI TRAINING TAB */}
+          {activeNav === 'training' && (
+            <section style={{ backgroundColor: '#ffffff', borderRadius: 14, border: '1px solid #e2e8f0', padding: 24 }}>
+              <h2 style={{ margin: 0, fontSize: 20, fontWeight: 800, color: '#0f172a' }}>
+                Echo AI Training — Discovery Cohort Manifest (N = 431)
+              </h2>
+              <p style={{ margin: '6px 0 16px 0', fontSize: 13.5, color: '#475569' }}>
+                Assign ground-truth ASE/EACVI 2025 diastolic grades to 5-view 2D B-mode discovery studies for fine-tuning and CSV export.
+              </p>
+              <button
+                onClick={() =>
+                  setTrainingRows([
+                    ...trainingRows,
+                    { id: `SRIHER_TRAIN_${trainingRows.length + 1}`, grade: 'Normal', views: 'PLAX, PSAX, A4C, A2C, A3C' },
+                  ])
+                }
+                style={{ padding: '9px 16px', borderRadius: 8, border: 'none', backgroundColor: '#0284c7', color: '#fff', fontWeight: 700, cursor: 'pointer' }}
+              >
+                + Add Discovery Study Entry
+              </button>
+              {trainingRows.length > 0 && (
+                <div style={{ marginTop: 14, fontSize: 13 }}>
+                  {trainingRows.map((r, i) => (
+                    <div key={i} style={{ padding: 10, borderBottom: '1px solid #e2e8f0', display: 'flex', justifyContent: 'space-between' }}>
+                      <span><strong>{r.id}</strong> ({r.views})</span>
+                      <span>Ground Truth: <strong>{r.grade}</strong></span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
           )}
         </div>
 
-        {/* RIGHT SIDE BANNER: 1) ALL NON-DOPPLER QUANTIFYING PARAMETERS & 2) ASE 2025 DOPPLER + FLOWCHART */}
-        <aside style={{ position: 'sticky', top: '16px', backgroundColor: '#ffffff', border: '1px solid #cbd5e1', borderRadius: '16px', padding: '16px', boxShadow: '0 4px 12px rgba(15, 23, 42, 0.05)' }}>
-          {/* Banner Switcher Tabs */}
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px', backgroundColor: '#f1f5f9', padding: '4px', borderRadius: '10px', marginBottom: '12px' }}>
+        {/* Right-Hand Interactive 3-Tab Reference & Methodology Sidebar (Items 1 & 2 Renamed) */}
+        <aside style={{ backgroundColor: '#ffffff', borderRadius: 14, border: '1px solid #e2e8f0', padding: 18, boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
+          <div style={{ display: 'flex', gap: 6, backgroundColor: '#f1f5f9', padding: 4, borderRadius: 10 }}>
             <button
-              type="button"
-              onClick={() => setSideBannerTab('non-doppler')}
+              onClick={() => setSideTab('arch')}
               style={{
-                padding: '8px 6px',
-                borderRadius: '8px',
+                flex: 1,
+                padding: '8px 10px',
+                borderRadius: 8,
                 border: 'none',
-                backgroundColor: sideBannerTab === 'non-doppler' ? '#0284c7' : 'transparent',
-                color: sideBannerTab === 'non-doppler' ? '#ffffff' : '#334155',
-                fontWeight: '800',
-                fontSize: '11.5px',
+                backgroundColor: sideTab === 'arch' ? '#0284c7' : 'transparent',
+                color: sideTab === 'arch' ? '#ffffff' : '#334155',
+                fontWeight: 700,
+                fontSize: 12,
                 cursor: 'pointer',
               }}
             >
-              Non-Doppler Parameters ({NON_DOPPLER_PARAMETERS.length})
+              Architecture and Methodology
             </button>
+
             <button
-              type="button"
-              onClick={() => setSideBannerTab('doppler')}
+              onClick={() => setSideTab('nondoppler')}
               style={{
-                padding: '8px 6px',
-                borderRadius: '8px',
+                padding: '8px 10px',
+                borderRadius: 8,
                 border: 'none',
-                backgroundColor: sideBannerTab === 'doppler' ? '#0284c7' : 'transparent',
-                color: sideBannerTab === 'doppler' ? '#ffffff' : '#334155',
-                fontWeight: '800',
-                fontSize: '11.5px',
+                backgroundColor: sideTab === 'nondoppler' ? '#0284c7' : 'transparent',
+                color: sideTab === 'nondoppler' ? '#ffffff' : '#334155',
+                fontWeight: 700,
+                fontSize: 12,
                 cursor: 'pointer',
               }}
             >
-              ASE 2025 Doppler ({ASE_2025_DOPPLER_PARAMETERS.length})
+              Non-Doppler (12)
+            </button>
+
+            <button
+              onClick={() => setSideTab('doppler')}
+              style={{
+                padding: '8px 10px',
+                borderRadius: 8,
+                border: 'none',
+                backgroundColor: sideTab === 'doppler' ? '#0284c7' : 'transparent',
+                color: sideTab === 'doppler' ? '#ffffff' : '#334155',
+                fontWeight: 700,
+                fontSize: 12,
+                cursor: 'pointer',
+              }}
+            >
+              ASE Doppler (9)
             </button>
           </div>
 
-          <div style={{ maxHeight: 'calc(100vh - 145px)', overflowY: 'auto', paddingRight: '4px' }}>
-            {/* BANNER A: ALL NON-DOPPLER QUANTIFYING PARAMETERS */}
-            {sideBannerTab === 'non-doppler' && (
-              <div>
-                <div style={{ fontSize: '11.5px', color: '#475569', marginBottom: '10px', lineHeight: '1.4' }}>
-                  Click any <strong>2D B-Mode / Speckle-Tracking / M-Mode</strong> quantifying parameter to view its Normal, Grade I, Grade II, Grade III ranges &amp; guideline source:
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {NON_DOPPLER_PARAMETERS.map((param) => {
-                    const isOpen = Boolean(openParamIds[param.id]);
-                    return (
-                      <div key={param.id} style={{ border: '1px solid #cbd5e1', borderRadius: '10px', overflow: 'hidden', backgroundColor: '#ffffff' }}>
-                        <button
-                          type="button"
-                          onClick={() => toggleParamAccordion(param.id)}
-                          style={{
-                            width: '100%',
-                            padding: '10px 12px',
-                            backgroundColor: isOpen ? '#f0f9ff' : '#f8fafc',
-                            border: 'none',
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            gap: '8px',
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a' }}>{param.name}</div>
-                            <div style={{ fontSize: '10.5px', color: '#0284c7', fontWeight: '700', marginTop: '2px' }}>{param.view}</div>
-                          </div>
-                          <span style={{ fontSize: '13px', fontWeight: '800', color: '#0284c7' }}>{isOpen ? '▾' : '▸'}</span>
-                        </button>
-
-                        {isOpen && (
-                          <div style={{ padding: '10px 12px', borderTop: '1px solid #e2e8f0', backgroundColor: '#ffffff' }}>
-                            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
-                              <tbody>
-                                <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
-                                  <td style={{ padding: '5px 4px', fontWeight: '800', color: '#059669', width: '92px' }}>Normal Range</td>
-                                  <td style={{ padding: '5px 4px', color: '#0f172a', fontWeight: '600' }}>{param.normal}</td>
-                                </tr>
-                                <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
-                                  <td style={{ padding: '5px 4px', fontWeight: '800', color: '#0284c7' }}>Grade I</td>
-                                  <td style={{ padding: '5px 4px', color: '#334155' }}>{param.grade1}</td>
-                                </tr>
-                                <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
-                                  <td style={{ padding: '5px 4px', fontWeight: '800', color: '#d97706' }}>Grade II</td>
-                                  <td style={{ padding: '5px 4px', color: '#334155' }}>{param.grade2}</td>
-                                </tr>
-                                <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
-                                  <td style={{ padding: '5px 4px', fontWeight: '800', color: '#dc2626' }}>Grade III</td>
-                                  <td style={{ padding: '5px 4px', color: '#334155' }}>{param.grade3}</td>
-                                </tr>
-                                <tr>
-                                  <td style={{ padding: '6px 4px 2px 4px', fontWeight: '800', color: '#475569', verticalAlign: 'top' }}>Source &amp; Year</td>
-                                  <td style={{ padding: '6px 4px 2px 4px', color: '#475569', fontStyle: 'italic', lineHeight: '1.35' }}>{param.source}</td>
-                                </tr>
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+          {sideTab === 'arch' && (
+            <div style={{ marginTop: 14 }}>
+              <div style={{ fontSize: 12.5, color: '#475569', marginBottom: 12 }}>
+                Click each section to inspect the Doppler-free physiology steps, derivation pipeline, AI models, methods &amp; dependencies:
               </div>
-            )}
 
-            {/* BANNER B: ASE 2025 DOPPLER FLOWCHART + ALL DOPPLER PARAMETERS */}
-            {sideBannerTab === 'doppler' && (
-              <div>
-                {/* ASE 2025 Diagnostic Algorithm Flowchart */}
-                <div style={{ backgroundColor: '#f8fafc', border: '1px solid #cbd5e1', borderRadius: '10px', padding: '10px', marginBottom: '12px' }}>
-                  <div style={{ fontSize: '11.5px', fontWeight: '800', color: '#0f172a', marginBottom: '6px' }}>
-                    ASE 2025 LV Diastolic Function &amp; LAP Flowchart
-                  </div>
-                  <div style={{ fontSize: '10.5px', backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: '6px', padding: '7px', marginBottom: '6px', lineHeight: '1.4' }}>
-                    <strong>3 Primary Variables:</strong><br />
-                    1. Septal e′ ≤6 or Lateral e′ ≤7 (Avg ≤6.5 cm/s)<br />
-                    2. Septal E/e′ ≥15, Lateral ≥13 (Avg ≥14)<br />
-                    3. TR Vmax ≥2.8 m/s (PASP ≥35 mmHg)
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px', fontSize: '10px', lineHeight: '1.35' }}>
-                    <div style={{ backgroundColor: '#dcfce7', color: '#166534', padding: '6px', borderRadius: '6px', fontWeight: '700' }}>
-                      All 3 Normal → Normal DF (Normal LAP)
+              {[
+                {
+                  title: '1. Doppler Free Physiology Steps',
+                  sub: 'How 2D B-mode myocardial motion replaces spectral Doppler',
+                  body: 'Step 1: Acoustic window isolation (PLAX, PSAX, A4C, A2C, A3C) filtering out Doppler/M-mode.\nStep 2: Early diastolic untwisting & annular recoil kinematics captured across 16-frame cine loops.\nStep 3: Left atrial reservoir/conduit compliance & chamber emptying dynamics (LAEF, LAEI, SR_E).\nStep 4: Multi-view fusion mapping mechanical relaxation & LA remodeling into Normal, Grade I, Grade II, or Grade III LVDD and LAP status.',
+                },
+                {
+                  title: '2. Output Derivation Technique (Technical Flowchart)',
+                  sub: 'End-to-end tensor pipeline from raw DICOM to final JSON',
+                  body: 'Raw Echo Folder (5 or 40+ clips) → DICOM/Filename Doppler & M-Mode Gate → 5-View Selection (PLAX, PSAX, A4C, A2C, A3C) → 9% Header Masking → 16-Frame 224×224 Tensor → PanEcho ConvNeXt + Temporal Transformer + Sector-Locked Cavity Tracker → AI LVDFA, AI LAP Assessment & Parameter-Denominator Confidence.',
+                },
+                {
+                  title: '3. AI Models & Foundation Architecture Used',
+                  sub: 'Spatiotemporal transformers & computer vision backbones',
+                  body: 'CarDS-Yale PanEcho Foundation Model (ConvNeXt-Tiny 2D spatial encoder + Temporal Frame Transformer, JAMA June 2025) paired with OpenCV Connected-Component Sector Cavity Tracker and ConvNeXt final-stage Grad-CAM saliency overlays.',
+                },
+                {
+                  title: '4. Clinical & Signal Processing Methods Used',
+                  sub: 'Standardization, de-identification & biomarker formulas',
+                  body: 'Top 9% ultrasound PHI banner masking, ImageNet normalization, connected-component acoustic fan isolation, post-systolic cavity recoil slope calibrated by DICOM FrameTime/fps, and ASE/EACVI 2025 staging thresholds.',
+                },
+                {
+                  title: '5. Software Stack & Dependencies Used',
+                  sub: 'Frontend, inference API & medical imaging libraries',
+                  body: 'Next.js 14 (React 18), FastAPI + Uvicorn, PyTorch, timm, pydicom, pylibjpeg, OpenCV-Headless, NumPy, SciPy, and Docker Compose / Coolify deployment.',
+                },
+              ].map((item, idx) => (
+                <div
+                  key={idx}
+                  onClick={() => setOpenAccordion(openAccordion === idx ? -1 : idx)}
+                  style={{
+                    border: '1px solid #cbd5e1',
+                    borderRadius: 10,
+                    padding: '12px 14px',
+                    marginBottom: 10,
+                    backgroundColor: '#f8fafc',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ fontWeight: 700, fontSize: 13.5, color: '#0f172a' }}>{item.title}</div>
+                  <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>{item.sub}</div>
+                  {openAccordion === idx && (
+                    <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid #e2e8f0', fontSize: 12.5, color: '#1e293b', whiteSpace: 'pre-line', lineHeight: 1.5 }}>
+                      {item.body}
                     </div>
-                    <div style={{ backgroundColor: '#e0f2fe', color: '#075985', padding: '6px', borderRadius: '6px', fontWeight: '700' }}>
-                      Reduced e′ only + E/A ≤0.8 → Grade I (Normal LAP)
-                    </div>
-                    <div style={{ backgroundColor: '#fef3c7', color: '#92400e', padding: '6px', borderRadius: '6px', fontWeight: '700' }}>
-                      2 Abnormal or E/A &gt;0.8 → Check PV S/D ≤0.67, LARS ≤18%, LAVi &gt;34, IVRT ≤70ms
-                    </div>
-                    <div style={{ backgroundColor: '#fee2e2', color: '#991b1b', padding: '6px', borderRadius: '6px', fontWeight: '700' }}>
-                      Increased LAP: E/A &lt;2 → Grade II • E/A ≥2 → Grade III
-                    </div>
-                  </div>
+                  )}
                 </div>
+              ))}
+            </div>
+          )}
 
-                <div style={{ fontSize: '11.5px', color: '#475569', marginBottom: '8px' }}>
-                  Click any <strong>ASE 2025 Doppler Parameter</strong> to view Normal, Grade I–III ranges &amp; source:
+          {sideTab === 'nondoppler' && (
+            <div style={{ marginTop: 14, maxHeight: 620, overflowY: 'auto' }}>
+              {NON_DOPPLER_PARAMS.map((p, i) => (
+                <div key={i} style={{ padding: 10, border: '1px solid #e2e8f0', borderRadius: 8, marginBottom: 8, fontSize: 12 }}>
+                  <div style={{ fontWeight: 700, color: '#0f172a' }}>{p.name}</div>
+                  <div style={{ color: '#0369a1', marginTop: 3 }}>Normal: {p.normal}</div>
+                  <div style={{ color: '#475569', marginTop: 2 }}>G1: {p.g1} | G2: {p.g2} | G3: {p.g3}</div>
+                  <div style={{ color: '#94a3b8', fontSize: 11, marginTop: 2 }}>Ref: {p.ref}</div>
                 </div>
+              ))}
+            </div>
+          )}
 
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                  {ASE_2025_DOPPLER_PARAMETERS.map((param) => {
-                    const isOpen = Boolean(openParamIds[param.id]);
-                    return (
-                      <div key={param.id} style={{ border: '1px solid #cbd5e1', borderRadius: '10px', overflow: 'hidden', backgroundColor: '#ffffff' }}>
-                        <button
-                          type="button"
-                          onClick={() => toggleParamAccordion(param.id)}
-                          style={{
-                            width: '100%',
-                            padding: '10px 12px',
-                            backgroundColor: isOpen ? '#f0f9ff' : '#f8fafc',
-                            border: 'none',
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            gap: '8px',
-                            cursor: 'pointer',
-                            textAlign: 'left',
-                          }}
-                        >
-                          <div>
-                            <div style={{ fontSize: '12px', fontWeight: '800', color: '#0f172a' }}>{param.name}</div>
-                            <div style={{ fontSize: '10.5px', color: '#0284c7', fontWeight: '700', marginTop: '2px' }}>{param.view}</div>
-                          </div>
-                          <span style={{ fontSize: '13px', fontWeight: '800', color: '#0284c7' }}>{isOpen ? '▾' : '▸'}</span>
-                        </button>
-
-                        {isOpen && (
-                          <div style={{ padding: '10px 12px', borderTop: '1px solid #e2e8f0', backgroundColor: '#ffffff' }}>
-                            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '11px' }}>
-                              <tbody>
-                                <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
-                                  <td style={{ padding: '5px 4px', fontWeight: '800', color: '#059669', width: '92px' }}>Normal Range</td>
-                                  <td style={{ padding: '5px 4px', color: '#0f172a', fontWeight: '600' }}>{param.normal}</td>
-                                </tr>
-                                <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
-                                  <td style={{ padding: '5px 4px', fontWeight: '800', color: '#0284c7' }}>Grade I</td>
-                                  <td style={{ padding: '5px 4px', color: '#334155' }}>{param.grade1}</td>
-                                </tr>
-                                <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
-                                  <td style={{ padding: '5px 4px', fontWeight: '800', color: '#d97706' }}>Grade II</td>
-                                  <td style={{ padding: '5px 4px', color: '#334155' }}>{param.grade2}</td>
-                                </tr>
-                                <tr style={{ borderBottom: '1px solid #f1f5f9' }}>
-                                  <td style={{ padding: '5px 4px', fontWeight: '800', color: '#dc2626' }}>Grade III</td>
-                                  <td style={{ padding: '5px 4px', color: '#334155' }}>{param.grade3}</td>
-                                </tr>
-                                <tr>
-                                  <td style={{ padding: '6px 4px 2px 4px', fontWeight: '800', color: '#475569', verticalAlign: 'top' }}>Source &amp; Year</td>
-                                  <td style={{ padding: '6px 4px 2px 4px', color: '#475569', fontStyle: 'italic', lineHeight: '1.35' }}>{param.source}</td>
-                                </tr>
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+          {sideTab === 'doppler' && (
+            <div style={{ marginTop: 14, maxHeight: 620, overflowY: 'auto' }}>
+              {ASE_DOPPLER_PARAMS.map((p, i) => (
+                <div key={i} style={{ padding: 10, border: '1px solid #e2e8f0', borderRadius: 8, marginBottom: 8, fontSize: 12 }}>
+                  <div style={{ fontWeight: 700, color: '#0f172a' }}>{p.name}</div>
+                  <div style={{ color: '#0369a1', marginTop: 3 }}>Normal: {p.normal}</div>
+                  <div style={{ color: '#475569', marginTop: 2 }}>G1: {p.g1} | G2: {p.g2} | G3: {p.g3}</div>
+                  <div style={{ color: '#94a3b8', fontSize: 11, marginTop: 2 }}>Ref: {p.ref}</div>
                 </div>
-              </div>
-            )}
-          </div>
+              ))}
+            </div>
+          )}
         </aside>
-      </div>
+      </main>
     </div>
   );
 }
