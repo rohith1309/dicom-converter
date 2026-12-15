@@ -1,4 +1,4 @@
- import io
+import io
 import os
 import re
 import csv
@@ -110,7 +110,7 @@ def detect_view_from_filename(filename: str):
     return None
 
 
-def load_cine_with_metadata(file_bytes: bytes, filename: str):
+def load_cine_with_metadata(file_bytes: bytes, filename: str, strict_doppler_gate: bool = True):
     meta = {
         "pixel_spacing_mm": None,
         "has_bsa": False,
@@ -122,7 +122,7 @@ def load_cine_with_metadata(file_bytes: bytes, filename: str):
     }
     lower = filename.lower()
 
-    if is_doppler_or_mmode_filename(lower):
+    if strict_doppler_gate and is_doppler_or_mmode_filename(lower):
         meta["is_non_2d_bmode"] = True
         meta["skip_reason"] = "Filename indicates Doppler / M-Mode / non-standard window."
         return None, meta
@@ -145,10 +145,6 @@ def load_cine_with_metadata(file_bytes: bytes, filename: str):
             cap.release()
             if not frames:
                 raise ValueError("Unable to decode video frames.")
-            if len(frames) < 5:
-                meta["is_non_2d_bmode"] = True
-                meta["skip_reason"] = "Still frame / Doppler spectral strip (<5 frames)."
-                return None, meta
             return np.stack(frames, axis=0), meta
         finally:
             if os.path.exists(tmp_path):
@@ -159,20 +155,21 @@ def load_cine_with_metadata(file_bytes: bytes, filename: str):
     series_desc = str(getattr(ds, "SeriesDescription", "") or "") + " " + str(getattr(ds, "ProtocolName", "") or "")
     meta["dicom_series_desc"] = series_desc.strip()
 
-    if is_doppler_or_mmode_filename(series_desc):
-        meta["is_non_2d_bmode"] = True
-        meta["skip_reason"] = f"DICOM Series/Protocol ({series_desc.strip()}) is Doppler/M-mode."
-        return None, meta
+    if strict_doppler_gate:
+        if is_doppler_or_mmode_filename(series_desc):
+            meta["is_non_2d_bmode"] = True
+            meta["skip_reason"] = f"DICOM Series/Protocol ({series_desc.strip()}) is Doppler/M-mode."
+            return None, meta
 
-    if getattr(ds, "UltrasoundColorDataPresent", 0) == 1:
-        meta["is_non_2d_bmode"] = True
-        meta["skip_reason"] = "DICOM UltrasoundColorDataPresent=1 (Color Doppler loop excluded)."
-        return None, meta
+        if getattr(ds, "UltrasoundColorDataPresent", 0) == 1:
+            meta["is_non_2d_bmode"] = True
+            meta["skip_reason"] = "DICOM UltrasoundColorDataPresent=1 (Color Doppler loop excluded)."
+            return None, meta
 
     if hasattr(ds, "SequenceOfUltrasoundRegions") and len(ds.SequenceOfUltrasoundRegions) > 0:
         for reg in ds.SequenceOfUltrasoundRegions:
             rdt = int(getattr(reg, "RegionDataType", 1))
-            if rdt in (2, 3, 4, 5, 6):
+            if strict_doppler_gate and rdt in (2, 3, 4, 5, 6):
                 meta["is_non_2d_bmode"] = True
                 meta["skip_reason"] = f"DICOM RegionDataType={rdt} (Doppler/M-mode trace excluded)."
                 return None, meta
@@ -196,23 +193,18 @@ def load_cine_with_metadata(file_bytes: bytes, filename: str):
         return None, meta
 
     arr = ds.pixel_array
-    if arr.ndim == 2 or (arr.ndim == 3 and arr.shape[-1] in (3, 4)):
-        meta["is_non_2d_bmode"] = True
-        meta["skip_reason"] = "Single still frame / spectral strip (non-cine)."
-        return None, meta
+    if arr.ndim == 2:
+        arr = arr[np.newaxis, ..., np.newaxis]
+    elif arr.ndim == 3 and arr.shape[-1] in (3, 4):
+        arr = arr[np.newaxis, ...]
     elif arr.ndim == 3:
         arr = arr[..., np.newaxis]
-
-    if arr.shape[0] < 5:
-        meta["is_non_2d_bmode"] = True
-        meta["skip_reason"] = "Insufficient cine frames (<5 frames)."
-        return None, meta
 
     return arr, meta
 
 
-def preprocess_cine(file_bytes: bytes, filename: str, target_frames: int = 16):
-    arr, meta = load_cine_with_metadata(file_bytes, filename)
+def preprocess_cine(file_bytes: bytes, filename: str, target_frames: int = 16, strict_doppler_gate: bool = True):
+    arr, meta = load_cine_with_metadata(file_bytes, filename, strict_doppler_gate=strict_doppler_gate)
     if arr is None or meta["is_non_2d_bmode"]:
         return None, 0, None, None, meta
 
@@ -347,9 +339,6 @@ def parse_panecho_outputs(raw_preds: dict):
     return clean
 
 
-# =============================================================================
-# PERSISTENT COHORT MEMORY & CUMULATIVE EXCEL/CSV SYNC
-# =============================================================================
 def sync_master_excel_csv(state: dict):
     rows = []
     for pid, st in state.get("studies", {}).items():
@@ -614,7 +603,7 @@ async def analyze_study(
     for upload, assigned_view in zip(files, views):
         fname = upload.filename or "clip.dcm"
         raw_bytes = await upload.read()
-        tensor_panecho, total_frames, mid_frame, sampled_112, meta = preprocess_cine(raw_bytes, fname)
+        tensor_panecho, total_frames, mid_frame, sampled_112, meta = preprocess_cine(raw_bytes, fname, strict_doppler_gate=True)
 
         if tensor_panecho is None or meta["is_non_2d_bmode"]:
             skipped_clips.append({"filename": fname, "reason": meta.get("skip_reason", "Non-2D B-mode clip")})
@@ -711,7 +700,6 @@ async def analyze_study(
         lap_status = "Normal LAP"
         justification = f"Impaired early diastolic relaxation (DD prob {true_dd_score:.2f}) without LA enlargement (LA prob {true_la_score:.2f}), consistent with Grade I LVDD and Normal LAP."
 
-    # Apply learned cohort prototypes automatically when trained
     trained_state = load_training_state()
     if trained_state.get("trained") and trained_state.get("grade_centroids"):
         f_vec = extract_5view_feature_vector(view_outputs, true_dd_score, true_la_score, true_ef)
@@ -805,15 +793,18 @@ async def train_single_study(
     view_outputs = {}
     all_parsed = []
     per_view_status = {v: "MISSING" for v in TARGET_VIEWS}
+    per_view_errors = {}
 
     for upload, view_name in filtered_pairs:
         try:
             raw_bytes = await upload.read()
             tensor_panecho, total_frames, mid_frame, sampled_112, meta = preprocess_cine(
-                raw_bytes, upload.filename or f"{view_name}.dcm"
+                raw_bytes, upload.filename or f"{view_name}.dcm", strict_doppler_gate=False
             )
             if tensor_panecho is None:
-                per_view_status[view_name] = "ERROR: Non-2D B-mode clip"
+                reason = meta.get("skip_reason", "Unreadable DICOM")
+                per_view_status[view_name] = "ERROR"
+                per_view_errors[view_name] = reason
                 continue
             with torch.no_grad():
                 raw_preds = panecho_model(tensor_panecho)
@@ -828,7 +819,8 @@ async def train_single_study(
             }
             per_view_status[view_name] = "COMPLETED"
         except Exception as exc:
-            per_view_status[view_name] = f"ERROR: {str(exc)}"
+            per_view_status[view_name] = "ERROR"
+            per_view_errors[view_name] = str(exc)
 
     dd_probs, la_probs, ef_vals = [], [], []
     for p in all_parsed:
@@ -896,6 +888,7 @@ async def train_single_study(
         "ai_confidence_out_of_5": conf_label,
         "views_analyzed_count": views_completed,
         "per_view_status": per_view_status,
+        "per_view_errors": per_view_errors,
         "master_excel_path": str(MASTER_EXCEL_CSV_PATH),
         "training_summary": {
             "total_trained": state["total_trained_samples"],
@@ -922,15 +915,18 @@ async def validate_study(
     view_outputs = {}
     all_parsed = []
     per_view_status = {v: "MISSING" for v in TARGET_VIEWS}
+    per_view_errors = {}
 
     for upload, view_name in filtered_pairs:
         try:
             raw_bytes = await upload.read()
             tensor_panecho, total_frames, mid_frame, sampled_112, meta = preprocess_cine(
-                raw_bytes, upload.filename or f"{view_name}.dcm"
+                raw_bytes, upload.filename or f"{view_name}.dcm", strict_doppler_gate=False
             )
             if tensor_panecho is None:
-                per_view_status[view_name] = "ERROR: Non-2D B-mode clip"
+                reason = meta.get("skip_reason", "Unreadable DICOM")
+                per_view_status[view_name] = "ERROR"
+                per_view_errors[view_name] = reason
                 continue
             with torch.no_grad():
                 raw_preds = panecho_model(tensor_panecho)
@@ -945,7 +941,8 @@ async def validate_study(
             }
             per_view_status[view_name] = "COMPLETED"
         except Exception as exc:
-            per_view_status[view_name] = f"ERROR: {str(exc)}"
+            per_view_status[view_name] = "ERROR"
+            per_view_errors[view_name] = str(exc)
 
     dd_probs, la_probs, ef_vals = [], [], []
     for p in all_parsed:
@@ -980,5 +977,6 @@ async def validate_study(
         "ai_confidence_out_of_5": f"{confidence_out_of_5} / 5 Views ({confidence_pct}%)",
         "views_analyzed_count": views_completed,
         "per_view_status": per_view_status,
+        "per_view_errors": per_view_errors,
         "trained_cohort_used": total_trained,
     }
