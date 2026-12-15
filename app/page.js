@@ -30,8 +30,8 @@ function classifyClipFilename(filename) {
   return { status: 'candidate_2d', view: 'AUTO' };
 }
 
-function detectStrict5View(filename) {
-  const res = classifyClipFilename(filename);
+function detectStrict5View(text) {
+  const res = classifyClipFilename(text);
   return res.status === 'matched' ? res.view : null;
 }
 
@@ -63,10 +63,7 @@ const ASE_DOPPLER_PARAMS = [
 ];
 
 export default function EchoDiastolicFunctionApp() {
-  // Top Navigation Tab: 'multi' | 'uni' | 'training'
   const [activeNav, setActiveNav] = useState('multi');
-
-  // Right-Hand Reference Panel Tab (shown only on Multi-Assess & Uni-Assess): 'arch' | 'nondoppler' | 'doppler'
   const [sideTab, setSideTab] = useState('arch');
   const [openAccordion, setOpenAccordion] = useState(0);
 
@@ -80,10 +77,8 @@ export default function EchoDiastolicFunctionApp() {
   const [singleResult, setSingleResult] = useState(null);
   const [isSingleRunning, setIsSingleRunning] = useState(false);
 
-  // =========================================================================
-  // ECHO AI TRAINING (N = 431) & VALIDATION (N = 185) STATE
-  // =========================================================================
-  const [cohortMode, setCohortMode] = useState('train'); // 'train' | 'validate'
+  // Echo AI Training (N = 431) & Validation (N = 185) State
+  const [cohortMode, setCohortMode] = useState('train');
   const [selectedGroundTruth, setSelectedGroundTruth] = useState(GRADE_OPTIONS[0].label);
   const [trainingStudies, setTrainingStudies] = useState([]);
   const [validationStudies, setValidationStudies] = useState([]);
@@ -116,9 +111,29 @@ export default function EchoDiastolicFunctionApp() {
       .catch(() => null);
   }, [backendBase]);
 
-  // =========================================================================
-  // MULTI-ASSESS & UNI-ASSESS HELPERS
-  // =========================================================================
+  // Remove Handlers for Subgroups & Individual Patient Studies
+  const removeTrainingStudy = (patientId) => {
+    setTrainingStudies((prev) => prev.filter((item) => item.patientId !== patientId));
+  };
+
+  const clearTrainingSubgroup = (gradeLabel) => {
+    setTrainingStudies((prev) => prev.filter((item) => item.groundTruth !== gradeLabel));
+  };
+
+  const removeValidationStudy = (patientId) => {
+    setValidationStudies((prev) => prev.filter((item) => item.patientId !== patientId));
+    setValidationResults((prev) => prev.filter((row) => row.patientId !== patientId));
+  };
+
+  const removeBatchStudy = (patientId) => {
+    setBatchStudies((prev) => prev.filter((item) => item.patientId !== patientId));
+    setBatchResults((prev) => {
+      const copy = { ...prev };
+      delete copy[patientId];
+      return copy;
+    });
+  };
+
   const filterStudyFiles = (fileList) => {
     const matched = {};
     const candidates = [];
@@ -169,6 +184,7 @@ export default function EchoDiastolicFunctionApp() {
 
     setBatchStudies(parsed);
     setBatchResults({});
+    e.target.value = '';
   };
 
   const handleSingleFolderUpload = (e) => {
@@ -183,6 +199,7 @@ export default function EchoDiastolicFunctionApp() {
       ...filterStudyFiles(files),
     });
     setSingleResult(null);
+    e.target.value = '';
   };
 
   const evaluateStudy = async (study) => {
@@ -229,28 +246,58 @@ export default function EchoDiastolicFunctionApp() {
     setIsSingleRunning(false);
   };
 
-  // =========================================================================
-  // ECHO AI TRAINING (N = 431) & VALIDATION (N = 185) HANDLERS
-  // =========================================================================
   const parseMultiPatientFolders = (fileList, assignedGT) => {
     const grouped = {};
+
     for (const file of fileList) {
-      const parts = (file.webkitRelativePath || file.name).split('/');
-      const patientId = parts.length >= 2 ? parts[parts.length - 2] : 'Patient_01';
+      const relPath = file.webkitRelativePath || file.name;
+      const parts = relPath.split('/').filter(Boolean);
+
+      let patientId = 'Patient_01';
+      if (parts.length >= 3) {
+        const parentDir = parts[parts.length - 2];
+        const grandParentDir = parts[parts.length - 3];
+        patientId = detectStrict5View(parentDir) ? grandParentDir : parentDir;
+      } else if (parts.length === 2) {
+        patientId = parts[0];
+      }
+
       if (!grouped[patientId]) grouped[patientId] = [];
       grouped[patientId].push(file);
     }
 
     return Object.entries(grouped).map(([patientId, pFiles]) => {
       const viewFiles = {};
+      const unassigned2DFiles = [];
+
       for (const f of pFiles) {
-        const v = detectStrict5View(f.name);
-        if (v && (!viewFiles[v] || f.size > viewFiles[v].size)) {
-          viewFiles[v] = f;
+        const relPath = f.webkitRelativePath || f.name;
+        const lowerName = f.name.toLowerCase();
+
+        if (lowerName.startsWith('.') || lowerName.endsWith('.json') || lowerName.endsWith('.txt') || lowerName.endsWith('.csv')) {
+          continue;
+        }
+        if (DOPPLER_MMODE_RE.test(relPath)) {
+          continue;
+        }
+
+        const matchedView = detectStrict5View(f.name) || detectStrict5View(relPath);
+        if (matchedView) {
+          if (!viewFiles[matchedView] || f.size > viewFiles[matchedView].size) {
+            viewFiles[matchedView] = f;
+          }
+        } else {
+          unassigned2DFiles.push(f);
         }
       }
 
-      // Format exact audit string: e.g. (PLAX, PSAX, A4C-MISSING, A2C, A3C-MISSING)
+      unassigned2DFiles.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+      for (const f of unassigned2DFiles) {
+        const nextMissingView = STANDARD_VIEWS.find((v) => !viewFiles[v]);
+        if (!nextMissingView) break;
+        viewFiles[nextMissingView] = f;
+      }
+
       const viewAuditString = STANDARD_VIEWS.map((v) => (viewFiles[v] ? v : `${v}-MISSING`)).join(', ');
 
       return {
@@ -456,9 +503,6 @@ export default function EchoDiastolicFunctionApp() {
   const inspectedGradeObj = GRADE_OPTIONS.find((g) => g.short === inspectedGrade) || GRADE_OPTIONS[0];
   const inspectedStudies = trainingStudies.filter((s) => s.groundTruth === inspectedGradeObj.label);
 
-  // =========================================================================
-  // DIAGNOSTIC REPORT RENDERER (Multi-Assess & Uni-Assess)
-  // =========================================================================
   const renderDiagnosticReport = (report, titleLabel) => {
     if (!report) return null;
     if (report.error) {
@@ -566,7 +610,6 @@ export default function EchoDiastolicFunctionApp() {
 
   return (
     <div style={{ minHeight: '100vh', backgroundColor: '#f1f5f9' }}>
-      {/* Top Navigation Header */}
       <header
         style={{
           backgroundColor: '#0b132b',
@@ -639,7 +682,6 @@ export default function EchoDiastolicFunctionApp() {
         </nav>
       </header>
 
-      {/* Main Content Layout: Full-width for Echo AI Training (no right sidebar), 2-column for Multi-Assess & Uni-Assess */}
       <main
         style={{
           maxWidth: 1480,
@@ -652,17 +694,14 @@ export default function EchoDiastolicFunctionApp() {
         }}
       >
         {activeNav === 'training' ? (
-          /* ===================================================================== */
-          /* ECHO AI TRAINING (N = 431) & VALIDATION (N = 185) WORKSPACE           */
-          /* ===================================================================== */
-          <div style={{ display: 'grid', gridTemplateColumns: '340px minmax(0, 1fr)', gap: 22, alignItems: 'start' }}>
-            {/* Left-Side Banner: Grade Counts (NDF, G-1DD, G-2DD, G-3DD) & View Audit */}
+          <div style={{ display: 'grid', gridTemplateColumns: '360px minmax(0, 1fr)', gap: 22, alignItems: 'start' }}>
+            {/* Left-Side Banner: Grade Subgroups (NDF, G-1DD, G-2DD, G-3DD) + Remove Option */}
             <aside style={{ backgroundColor: '#ffffff', borderRadius: 14, border: '1px solid #cbd5e1', padding: 18, boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
               <div style={{ fontSize: 13, fontWeight: 800, color: '#0f172a', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                 Training Cohort Upload Tracker
               </div>
               <div style={{ fontSize: 12, color: '#475569', marginTop: 4 }}>
-                Total Uploaded: <strong>{trainingStudies.length} / 431</strong> Studies • Click a grade to inspect files &amp; missing views:
+                Total Uploaded: <strong>{trainingStudies.length} / 431</strong> Studies • Click a grade subgroup to inspect or remove uploaded folders:
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
@@ -705,10 +744,28 @@ export default function EchoDiastolicFunctionApp() {
                 })}
               </div>
 
-              {/* Drilldown list showing patient filenames & missing views when a grade is clicked */}
               <div style={{ marginTop: 18, borderTop: '1px solid #e2e8f0', paddingTop: 14 }}>
-                <div style={{ fontSize: 12.5, fontWeight: 800, color: '#0369a1', marginBottom: 8 }}>
-                  {inspectedGradeObj.short} Uploaded Studies ({inspectedStudies.length})
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 800, color: '#0369a1' }}>
+                    {inspectedGradeObj.short} Uploaded Studies ({inspectedStudies.length})
+                  </div>
+                  {inspectedStudies.length > 0 && (
+                    <button
+                      onClick={() => clearTrainingSubgroup(inspectedGradeObj.label)}
+                      style={{
+                        padding: '3px 8px',
+                        borderRadius: 6,
+                        border: '1px solid #fca5a5',
+                        backgroundColor: '#fef2f2',
+                        color: '#b91c1c',
+                        fontSize: 11,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Remove All {inspectedGradeObj.short}
+                    </button>
+                  )}
                 </div>
 
                 {inspectedStudies.length === 0 ? (
@@ -728,11 +785,29 @@ export default function EchoDiastolicFunctionApp() {
                           fontSize: 12,
                         }}
                       >
-                        <div style={{ fontWeight: 700, color: '#0f172a', display: 'flex', justifyContent: 'space-between' }}>
-                          <span>{st.patientId}</span>
-                          <span style={{ fontSize: 11, color: st.trained ? '#15803d' : '#0284c7' }}>
-                            {st.trained ? 'TRAINED' : 'STAGED'}
-                          </span>
+                        <div style={{ fontWeight: 700, color: '#0f172a', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <span style={{ wordBreak: 'break-all' }}>{st.patientId}</span>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                            <span style={{ fontSize: 10.5, fontWeight: 700, color: st.trained ? '#15803d' : '#0284c7' }}>
+                              {st.trained ? 'TRAINED' : 'STAGED'}
+                            </span>
+                            <button
+                              onClick={() => removeTrainingStudy(st.patientId)}
+                              title={`Remove ${st.patientId}`}
+                              style={{
+                                padding: '2px 7px',
+                                borderRadius: 5,
+                                border: '1px solid #fca5a5',
+                                backgroundColor: '#fee2e2',
+                                color: '#b91c1c',
+                                fontSize: 11,
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Remove
+                            </button>
+                          </div>
                         </div>
                         <div style={{ marginTop: 4, color: '#334155', fontFamily: 'monospace', fontSize: 11.5 }}>
                           ({st.viewAuditString})
@@ -792,7 +867,6 @@ export default function EchoDiastolicFunctionApp() {
                 </div>
               </div>
 
-              {/* Ground Truth Dropdown Selector */}
               <div style={{ marginTop: 18, display: 'grid', gridTemplateColumns: 'minmax(280px, 1.2fr) minmax(240px, 1fr)', gap: 16, alignItems: 'end', backgroundColor: '#f8fafc', padding: 16, borderRadius: 12, border: '1px solid #e2e8f0' }}>
                 <div>
                   <label style={{ display: 'block', fontSize: 12.5, fontWeight: 800, color: '#0f172a', marginBottom: 6 }}>
@@ -849,7 +923,6 @@ export default function EchoDiastolicFunctionApp() {
                 </div>
               </div>
 
-              {/* Training Cohort Table (N = 431) */}
               {cohortMode === 'train' && (
                 <div style={{ marginTop: 20 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
@@ -882,6 +955,7 @@ export default function EchoDiastolicFunctionApp() {
                             <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Patient ID</th>
                             <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Ground Truth</th>
                             <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>5-View Analysis Status (PLAX • PSAX • A4C • A2C • A3C)</th>
+                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1', textAlign: 'right' }}>Action</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -912,6 +986,24 @@ export default function EchoDiastolicFunctionApp() {
                                   })}
                                 </div>
                               </td>
+                              <td style={{ padding: '10px', textAlign: 'right' }}>
+                                <button
+                                  onClick={() => removeTrainingStudy(st.patientId)}
+                                  disabled={isLiveProcessing}
+                                  style={{
+                                    padding: '5px 10px',
+                                    borderRadius: 6,
+                                    border: '1px solid #fca5a5',
+                                    backgroundColor: '#fef2f2',
+                                    color: '#b91c1c',
+                                    fontSize: 11.5,
+                                    fontWeight: 700,
+                                    cursor: isLiveProcessing ? 'not-allowed' : 'pointer',
+                                  }}
+                                >
+                                  Remove
+                                </button>
+                              </td>
                             </tr>
                           ))}
                         </tbody>
@@ -921,7 +1013,6 @@ export default function EchoDiastolicFunctionApp() {
                 </div>
               )}
 
-              {/* Validation Cohort Table (N = 185) */}
               {cohortMode === 'validate' && (
                 <div style={{ marginTop: 20 }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
@@ -946,6 +1037,48 @@ export default function EchoDiastolicFunctionApp() {
                     </button>
                   </div>
 
+                  {validationStudies.length > 0 && validationResults.length === 0 && (
+                    <div style={{ overflowX: 'auto', marginBottom: 14 }}>
+                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
+                        <thead>
+                          <tr style={{ backgroundColor: '#f1f5f9', textAlign: 'left', color: '#334155' }}>
+                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Patient ID</th>
+                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Ground Truth</th>
+                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>5-View Audit</th>
+                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1', textAlign: 'right' }}>Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {validationStudies.map((st) => (
+                            <tr key={st.patientId} style={{ borderBottom: '1px solid #e2e8f0' }}>
+                              <td style={{ padding: '10px', fontWeight: 700 }}>{st.patientId}</td>
+                              <td style={{ padding: '10px', fontWeight: 600, color: '#0369a1' }}>{st.groundTruth}</td>
+                              <td style={{ padding: '10px', fontFamily: 'monospace', fontSize: 11.5 }}>({st.viewAuditString})</td>
+                              <td style={{ padding: '10px', textAlign: 'right' }}>
+                                <button
+                                  onClick={() => removeValidationStudy(st.patientId)}
+                                  disabled={isLiveProcessing}
+                                  style={{
+                                    padding: '5px 10px',
+                                    borderRadius: 6,
+                                    border: '1px solid #fca5a5',
+                                    backgroundColor: '#fef2f2',
+                                    color: '#b91c1c',
+                                    fontSize: 11.5,
+                                    fontWeight: 700,
+                                    cursor: isLiveProcessing ? 'not-allowed' : 'pointer',
+                                  }}
+                                >
+                                  Remove
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
                   {validationResults.length > 0 && (
                     <div style={{ overflowX: 'auto', marginTop: 14 }}>
                       <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
@@ -956,6 +1089,7 @@ export default function EchoDiastolicFunctionApp() {
                             <th style={{ padding: '11px 12px' }}>AI PREDICTION</th>
                             <th style={{ padding: '11px 12px' }}>AI CONFIDENCE SCORE (OUT OF 5 VIEWS)</th>
                             <th style={{ padding: '11px 12px' }}>5-View Audit</th>
+                            <th style={{ padding: '11px 12px', textAlign: 'right' }}>Action</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -970,6 +1104,23 @@ export default function EchoDiastolicFunctionApp() {
                               <td style={{ padding: '10px 12px', fontSize: 11.5, fontFamily: 'monospace', color: '#475569' }}>
                                 ({row.viewAudit})
                               </td>
+                              <td style={{ padding: '10px 12px', textAlign: 'right' }}>
+                                <button
+                                  onClick={() => removeValidationStudy(row.patientId)}
+                                  style={{
+                                    padding: '4px 9px',
+                                    borderRadius: 6,
+                                    border: '1px solid #fca5a5',
+                                    backgroundColor: '#fef2f2',
+                                    color: '#b91c1c',
+                                    fontSize: 11.5,
+                                    fontWeight: 700,
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  Remove
+                                </button>
+                              </td>
                             </tr>
                           ))}
                         </tbody>
@@ -979,7 +1130,6 @@ export default function EchoDiastolicFunctionApp() {
                 </div>
               )}
 
-              {/* Live Floating Screen Processing Overlay (Blue = Loading, Green = Completed, Red = Error) */}
               {isLiveProcessing && (
                 <div
                   style={{
@@ -1065,9 +1215,6 @@ export default function EchoDiastolicFunctionApp() {
             </section>
           </div>
         ) : (
-          /* ===================================================================== */
-          /* MULTI-ASSESS & UNI-ASSESS WORKSPACE + RIGHT REFERENCE SIDEBAR         */
-          /* ===================================================================== */
           <>
             <div>
               {activeNav === 'multi' && (
@@ -1133,11 +1280,28 @@ export default function EchoDiastolicFunctionApp() {
 
                       {batchStudies.map((st) => (
                         <div key={st.patientId} style={{ padding: 14, borderRadius: 10, border: '1px solid #e2e8f0', marginBottom: 10, backgroundColor: '#f8fafc' }}>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8 }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                             <strong>{st.patientId}</strong>
-                            <span style={{ fontSize: 12.5, color: '#475569' }}>
-                              Total Clips: <strong>{st.totalRawFiles}</strong> • Matched 2D Views: <strong>{Object.keys(st.matchedViews).join(', ') || 'Auto-Detecting 2D DICOMs'}</strong> • Doppler/M-Mode Filtered: <strong>{st.skippedDopplerCount}</strong>
-                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                              <span style={{ fontSize: 12.5, color: '#475569' }}>
+                                Total Clips: <strong>{st.totalRawFiles}</strong> • Matched 2D Views: <strong>{Object.keys(st.matchedViews).join(', ') || 'Auto-Detecting 2D DICOMs'}</strong> • Doppler/M-Mode Filtered: <strong>{st.skippedDopplerCount}</strong>
+                              </span>
+                              <button
+                                onClick={() => removeBatchStudy(st.patientId)}
+                                style={{
+                                  padding: '4px 9px',
+                                  borderRadius: 6,
+                                  border: '1px solid #fca5a5',
+                                  backgroundColor: '#fef2f2',
+                                  color: '#b91c1c',
+                                  fontSize: 11.5,
+                                  fontWeight: 700,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                Remove
+                              </button>
+                            </div>
                           </div>
                           {batchResults[st.patientId] && renderDiagnosticReport(batchResults[st.patientId], st.patientId)}
                         </div>
@@ -1195,21 +1359,38 @@ export default function EchoDiastolicFunctionApp() {
                           </div>
                         </div>
 
-                        <button
-                          onClick={runUniAssess}
-                          disabled={isSingleRunning}
-                          style={{
-                            padding: '10px 20px',
-                            borderRadius: 8,
-                            border: 'none',
-                            backgroundColor: isSingleRunning ? '#94a3b8' : '#0284c7',
-                            color: '#ffffff',
-                            fontWeight: 700,
-                            cursor: isSingleRunning ? 'not-allowed' : 'pointer',
-                          }}
-                        >
-                          {isSingleRunning ? 'Evaluating 5 Standard Views...' : 'Run Uni-Assess'}
-                        </button>
+                        <div style={{ display: 'flex', gap: 8 }}>
+                          <button
+                            onClick={() => { setSingleStudy(null); setSingleResult(null); }}
+                            style={{
+                              padding: '10px 14px',
+                              borderRadius: 8,
+                              border: '1px solid #fca5a5',
+                              backgroundColor: '#fef2f2',
+                              color: '#b91c1c',
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Remove
+                          </button>
+
+                          <button
+                            onClick={runUniAssess}
+                            disabled={isSingleRunning}
+                            style={{
+                              padding: '10px 20px',
+                              borderRadius: 8,
+                              border: 'none',
+                              backgroundColor: isSingleRunning ? '#94a3b8' : '#0284c7',
+                              color: '#ffffff',
+                              fontWeight: 700,
+                              cursor: isSingleRunning ? 'not-allowed' : 'pointer',
+                            }}
+                          >
+                            {isSingleRunning ? 'Evaluating 5 Standard Views...' : 'Run Uni-Assess'}
+                          </button>
+                        </div>
                       </div>
 
                       {singleResult && renderDiagnosticReport(singleResult, singleStudy.patientId)}
@@ -1219,7 +1400,6 @@ export default function EchoDiastolicFunctionApp() {
               )}
             </div>
 
-            {/* Right-Hand 3-Tab Sidebar (Shown ONLY on Multi-Assess & Uni-Assess) */}
             <aside style={{ backgroundColor: '#ffffff', borderRadius: 14, border: '1px solid #e2e8f0', padding: 18, boxShadow: '0 1px 3px rgba(0,0,0,0.04)' }}>
               <div style={{ display: 'flex', gap: 6, backgroundColor: '#f1f5f9', padding: 4, borderRadius: 10 }}>
                 <button
