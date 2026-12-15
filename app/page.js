@@ -1361,4 +1361,3 @@ export default function EchoDiastolicFunctionApp() {
     </div>
   );
 }
-```[cite: 4, 5]
