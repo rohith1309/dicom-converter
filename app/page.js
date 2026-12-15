@@ -84,6 +84,7 @@ export default function EchoDiastolicFunctionApp() {
   const [validationStudies, setValidationStudies] = useState([]);
   const [inspectedGrade, setInspectedGrade] = useState('G-1DD');
   const [validationResults, setValidationResults] = useState([]);
+  const [persistedTrainedCount, setPersistedTrainedCount] = useState(0);
 
   // Live Floating Screen Processing Overlay State
   const [isLiveProcessing, setIsLiveProcessing] = useState(false);
@@ -108,6 +109,11 @@ export default function EchoDiastolicFunctionApp() {
   useEffect(() => {
     fetch(`${backendBase}/training-status`)
       .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && typeof data.total_trained_samples === 'number') {
+          setPersistedTrainedCount(data.total_trained_samples);
+        }
+      })
       .catch(() => null);
   }, [backendBase]);
 
@@ -310,6 +316,7 @@ export default function EchoDiastolicFunctionApp() {
           return acc;
         }, {}),
         trained: false,
+        confidenceScore: '—',
       };
     });
   };
@@ -388,10 +395,18 @@ export default function EchoDiastolicFunctionApp() {
         });
 
         setLiveViewStates(updatedStatuses);
+        if (data?.training_summary?.total_trained) {
+          setPersistedTrainedCount(data.training_summary.total_trained);
+        }
         setTrainingStudies((prev) =>
           prev.map((item) =>
             item.patientId === study.patientId
-              ? { ...item, viewStatuses: updatedStatuses, trained: data.status === 'completed' }
+              ? {
+                  ...item,
+                  viewStatuses: updatedStatuses,
+                  trained: data.status === 'completed',
+                  confidenceScore: data.ai_confidence_out_of_5 || '—',
+                }
               : item
           )
         );
@@ -701,7 +716,7 @@ export default function EchoDiastolicFunctionApp() {
                 Training Cohort Upload Tracker
               </div>
               <div style={{ fontSize: 12, color: '#475569', marginTop: 4 }}>
-                Total Uploaded: <strong>{trainingStudies.length} / 431</strong> Studies • Click a grade subgroup to inspect or remove uploaded folders:
+                Session Staged: <strong>{trainingStudies.length} / 431</strong> • Saved in Master Excel: <strong>{persistedTrainedCount}</strong>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
@@ -829,7 +844,7 @@ export default function EchoDiastolicFunctionApp() {
                       : `Echo AI Validation — Holdout Set (N = 185 | Uploaded: ${validationStudies.length} / 185)`}
                   </h2>
                   <p style={{ margin: '5px 0 0 0', fontSize: 13, color: '#475569' }}>
-                    Strictly analyzes 5 standard 2D views (PLAX, PSAX, A4C, A2C, A3C) across multi-patient batch uploads.
+                    Strictly analyzes 5 standard 2D views (PLAX, PSAX, A4C, A2C, A3C) and appends all trained records into a single Master Excel (.csv) file.
                   </p>
                 </div>
 
@@ -925,26 +940,45 @@ export default function EchoDiastolicFunctionApp() {
 
               {cohortMode === 'train' && (
                 <div style={{ marginTop: 20 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 14 }}>
                     <div style={{ fontSize: 14, fontWeight: 700, color: '#0f172a' }}>
                       Staged Training Studies: {trainingStudies.length} / 431
                     </div>
-                    <button
-                      onClick={runBatchTraining}
-                      disabled={isLiveProcessing || trainingStudies.length === 0}
-                      style={{
-                        padding: '11px 22px',
-                        borderRadius: 8,
-                        border: 'none',
-                        backgroundColor: isLiveProcessing || trainingStudies.length === 0 ? '#94a3b8' : '#15803d',
-                        color: '#ffffff',
-                        fontWeight: 800,
-                        fontSize: 13.5,
-                        cursor: isLiveProcessing || trainingStudies.length === 0 ? 'not-allowed' : 'pointer',
-                      }}
-                    >
-                      {isLiveProcessing ? 'Training in Progress...' : `Train AI on All Staged Samples (${trainingStudies.length})`}
-                    </button>
+                    <div style={{ display: 'flex', gap: 10 }}>
+                      <a
+                        href={`${backendBase}/download-training-excel`}
+                        target="_blank"
+                        rel="noreferrer"
+                        style={{
+                          padding: '11px 16px',
+                          borderRadius: 8,
+                          border: '1px solid #0284c7',
+                          backgroundColor: '#f0f9ff',
+                          color: '#0369a1',
+                          fontWeight: 800,
+                          fontSize: 13,
+                          textDecoration: 'none',
+                        }}
+                      >
+                        Download Master Excel (.csv)
+                      </a>
+                      <button
+                        onClick={runBatchTraining}
+                        disabled={isLiveProcessing || trainingStudies.length === 0}
+                        style={{
+                          padding: '11px 22px',
+                          borderRadius: 8,
+                          border: 'none',
+                          backgroundColor: isLiveProcessing || trainingStudies.length === 0 ? '#94a3b8' : '#15803d',
+                          color: '#ffffff',
+                          fontWeight: 800,
+                          fontSize: 13.5,
+                          cursor: isLiveProcessing || trainingStudies.length === 0 ? 'not-allowed' : 'pointer',
+                        }}
+                      >
+                        {isLiveProcessing ? 'Training in Progress...' : `Train AI on All Staged Samples (${trainingStudies.length})`}
+                      </button>
+                    </div>
                   </div>
 
                   {trainingStudies.length > 0 && (
@@ -955,6 +989,7 @@ export default function EchoDiastolicFunctionApp() {
                             <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Patient ID</th>
                             <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Ground Truth</th>
                             <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>5-View Analysis Status (PLAX • PSAX • A4C • A2C • A3C)</th>
+                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>AI Trained &amp; Confidence Score</th>
                             <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1', textAlign: 'right' }}>Action</th>
                           </tr>
                         </thead>
@@ -985,6 +1020,9 @@ export default function EchoDiastolicFunctionApp() {
                                     );
                                   })}
                                 </div>
+                              </td>
+                              <td style={{ padding: '10px', fontWeight: 800, color: st.trained ? '#15803d' : '#64748b' }}>
+                                {st.trained ? `TRAINED • ${st.confidenceScore}` : 'PENDING TRAINING'}
                               </td>
                               <td style={{ padding: '10px', textAlign: 'right' }}>
                                 <button
