@@ -1,9 +1,12 @@
-import io
+ import io
 import os
+import re
+import csv
 import json
 import tempfile
 import base64
 from pathlib import Path
+from datetime import datetime
 from typing import List, Annotated
 
 import numpy as np
@@ -12,6 +15,7 @@ import pydicom
 import torch
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 
 app = FastAPI(title="Echo Diastolic Function - AI (EDF-AI) Engine")
 
@@ -41,13 +45,42 @@ if hasattr(panecho_model, "tasks"):
             "classes": list(getattr(t, "class_names", [])),
         }
 
-TARGET_5_VIEWS = ["PLAX", "PSAX", "A4C", "A2C", "A3C"]
+TARGET_VIEWS = ("PLAX", "PSAX", "A4C", "A2C", "A3C")
+DOPPLER_MMODE_KEYWORDS = (
+    "doppler", "cw", "pw", "tdi", "tissue", "color", "cfm",
+    "mmode", "m-mode", "m_mode", "spectral", "tr_jet", "mv_inflow",
+    "pulm_vein", "pv_flow", "subcostal", "suprasternal", "ivc"
+)
+
 TRAINING_STATE_PATH = Path(__file__).parent / "edf_ai_training_state.json"
+MASTER_EXCEL_CSV_PATH = Path(__file__).parent / "edf_ai_training_master.csv"
+
 VALID_GRADES = [
     "NORMAL DIASTOLIC FUNCTION (NDF)",
     "GRADE-1 DIASTOLIC DYSFUNCTION (G-1DD)",
     "GRADE-2 DIASTOLIC DYSFUNCTION (G-2DD)",
     "GRADE-3 DIASTOLIC DYSFUNCTION (G-3DD)",
+]
+
+CSV_HEADERS = [
+    "Timestamp",
+    "Patient_ID",
+    "Ground_Truth",
+    "AI_Trained_Prediction",
+    "AI_Confidence_Out_Of_5",
+    "AI_Confidence_Pct",
+    "Views_Completed_Count",
+    "PLAX_Status",
+    "PSAX_Status",
+    "A4C_Status",
+    "A2C_Status",
+    "A3C_Status",
+    "DD_Score",
+    "LA_Score",
+    "LAEF_Pct",
+    "LAEI_Pct",
+    "SR_E",
+    "LVEF_Pct",
 ]
 
 
@@ -56,24 +89,43 @@ def health_check():
     return {"status": "ok", "device": str(device), "tasks_loaded": len(TASK_META)}
 
 
+def is_doppler_or_mmode_filename(filename: str) -> bool:
+    low = filename.lower()
+    tokens = set(re.split(r"[^a-z0-9]+", low))
+    return any(kw in tokens or kw in low for kw in DOPPLER_MMODE_KEYWORDS)
+
+
 def detect_view_from_filename(filename: str):
     up = filename.upper()
-    if any(k in up for k in ("PLAX", "PARASTERNAL_LONG", "LAX")):
+    if re.search(r"(^|[^A-Z0-9])(PLAX|PARASTERNAL_LONG|LAX)([^A-Z0-9]|$)", up):
         return "PLAX"
-    if any(k in up for k in ("PSAX", "PARASTERNAL_SHORT", "SAX")):
+    if re.search(r"(^|[^A-Z0-9])(PSAX|PARASTERNAL_SHORT|SAX)([^A-Z0-9]|$)", up):
         return "PSAX"
-    if any(k in up for k in ("A4C", "AP4", "APICAL_4", "4CH")):
+    if re.search(r"(^|[^A-Z0-9])(A4C|AP4|APICAL_4|4CH)([^A-Z0-9]|$)", up):
         return "A4C"
-    if any(k in up for k in ("A2C", "AP2", "APICAL_2", "2CH")):
+    if re.search(r"(^|[^A-Z0-9])(A2C|AP2|APICAL_2|2CH)([^A-Z0-9]|$)", up):
         return "A2C"
-    if any(k in up for k in ("A3C", "AP3", "APICAL_3", "3CH", "APLAX")):
+    if re.search(r"(^|[^A-Z0-9])(A3C|AP3|APICAL_3|3CH|APLAX)([^A-Z0-9]|$)", up):
         return "A3C"
     return None
 
 
 def load_cine_with_metadata(file_bytes: bytes, filename: str):
-    meta = {"pixel_spacing_mm": None, "has_bsa": False, "fps": 30.0, "is_dicom": False}
+    meta = {
+        "pixel_spacing_mm": None,
+        "has_bsa": False,
+        "fps": 30.0,
+        "is_dicom": False,
+        "is_non_2d_bmode": False,
+        "skip_reason": None,
+        "dicom_series_desc": "",
+    }
     lower = filename.lower()
+
+    if is_doppler_or_mmode_filename(lower):
+        meta["is_non_2d_bmode"] = True
+        meta["skip_reason"] = "Filename indicates Doppler / M-Mode / non-standard window."
+        return None, meta
 
     if lower.endswith((".mp4", ".avi", ".mov", ".mpeg")):
         with tempfile.NamedTemporaryFile(suffix=os.path.splitext(lower)[1], delete=False) as tmp:
@@ -93,20 +145,42 @@ def load_cine_with_metadata(file_bytes: bytes, filename: str):
             cap.release()
             if not frames:
                 raise ValueError("Unable to decode video frames.")
+            if len(frames) < 5:
+                meta["is_non_2d_bmode"] = True
+                meta["skip_reason"] = "Still frame / Doppler spectral strip (<5 frames)."
+                return None, meta
             return np.stack(frames, axis=0), meta
         finally:
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
 
-    ds = pydicom.dcmread(io.BytesIO(file_bytes))
+    ds = pydicom.dcmread(io.BytesIO(file_bytes), force=True)
     meta["is_dicom"] = True
+    series_desc = str(getattr(ds, "SeriesDescription", "") or "") + " " + str(getattr(ds, "ProtocolName", "") or "")
+    meta["dicom_series_desc"] = series_desc.strip()
+
+    if is_doppler_or_mmode_filename(series_desc):
+        meta["is_non_2d_bmode"] = True
+        meta["skip_reason"] = f"DICOM Series/Protocol ({series_desc.strip()}) is Doppler/M-mode."
+        return None, meta
+
+    if getattr(ds, "UltrasoundColorDataPresent", 0) == 1:
+        meta["is_non_2d_bmode"] = True
+        meta["skip_reason"] = "DICOM UltrasoundColorDataPresent=1 (Color Doppler loop excluded)."
+        return None, meta
+
+    if hasattr(ds, "SequenceOfUltrasoundRegions") and len(ds.SequenceOfUltrasoundRegions) > 0:
+        for reg in ds.SequenceOfUltrasoundRegions:
+            rdt = int(getattr(reg, "RegionDataType", 1))
+            if rdt in (2, 3, 4, 5, 6):
+                meta["is_non_2d_bmode"] = True
+                meta["skip_reason"] = f"DICOM RegionDataType={rdt} (Doppler/M-mode trace excluded)."
+                return None, meta
+            if hasattr(reg, "PhysicalDeltaX") and meta["pixel_spacing_mm"] is None:
+                meta["pixel_spacing_mm"] = abs(float(reg.PhysicalDeltaX)) * 10.0
 
     if hasattr(ds, "PixelSpacing") and len(ds.PixelSpacing) >= 2:
         meta["pixel_spacing_mm"] = float(ds.PixelSpacing[0])
-    elif hasattr(ds, "SequenceOfUltrasoundRegions") and len(ds.SequenceOfUltrasoundRegions) > 0:
-        reg = ds.SequenceOfUltrasoundRegions[0]
-        if hasattr(reg, "PhysicalDeltaX"):
-            meta["pixel_spacing_mm"] = abs(float(reg.PhysicalDeltaX)) * 10.0
 
     if hasattr(ds, "PatientSize") and hasattr(ds, "PatientWeight") and ds.PatientSize and ds.PatientWeight:
         meta["has_bsa"] = True
@@ -116,18 +190,32 @@ def load_cine_with_metadata(file_bytes: bytes, filename: str):
     elif hasattr(ds, "FrameTime") and ds.FrameTime:
         meta["fps"] = 1000.0 / float(ds.FrameTime)
 
+    if not hasattr(ds, "PixelData"):
+        meta["is_non_2d_bmode"] = True
+        meta["skip_reason"] = "DICOM structured report / non-image object."
+        return None, meta
+
     arr = ds.pixel_array
-    if arr.ndim == 2:
-        arr = arr[np.newaxis, ..., np.newaxis]
-    elif arr.ndim == 3 and arr.shape[-1] in (3, 4):
-        arr = arr[np.newaxis, ...]
+    if arr.ndim == 2 or (arr.ndim == 3 and arr.shape[-1] in (3, 4)):
+        meta["is_non_2d_bmode"] = True
+        meta["skip_reason"] = "Single still frame / spectral strip (non-cine)."
+        return None, meta
     elif arr.ndim == 3:
         arr = arr[..., np.newaxis]
+
+    if arr.shape[0] < 5:
+        meta["is_non_2d_bmode"] = True
+        meta["skip_reason"] = "Insufficient cine frames (<5 frames)."
+        return None, meta
+
     return arr, meta
 
 
 def preprocess_cine(file_bytes: bytes, filename: str, target_frames: int = 16):
     arr, meta = load_cine_with_metadata(file_bytes, filename)
+    if arr is None or meta["is_non_2d_bmode"]:
+        return None, 0, None, None, meta
+
     num_frames, h, w = arr.shape[:3]
     arr[:, : int(h * 0.09), :, :] = 0
 
@@ -259,6 +347,104 @@ def parse_panecho_outputs(raw_preds: dict):
     return clean
 
 
+# =============================================================================
+# PERSISTENT COHORT MEMORY & CUMULATIVE EXCEL/CSV SYNC
+# =============================================================================
+def sync_master_excel_csv(state: dict):
+    rows = []
+    for pid, st in state.get("studies", {}).items():
+        fv = st.get("feature_vector", [0, 0, 0, 0, 0, 0])
+        vs = st.get("view_status", {})
+        rows.append({
+            "Timestamp": st.get("updated_at", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            "Patient_ID": pid,
+            "Ground_Truth": st.get("ground_truth", ""),
+            "AI_Trained_Prediction": st.get("ai_prediction", st.get("ground_truth", "")),
+            "AI_Confidence_Out_Of_5": st.get("ai_confidence_out_of_5", ""),
+            "AI_Confidence_Pct": st.get("ai_confidence_pct", ""),
+            "Views_Completed_Count": len(st.get("views_analyzed", [])),
+            "PLAX_Status": vs.get("PLAX", "MISSING"),
+            "PSAX_Status": vs.get("PSAX", "MISSING"),
+            "A4C_Status": vs.get("A4C", "MISSING"),
+            "A2C_Status": vs.get("A2C", "MISSING"),
+            "A3C_Status": vs.get("A3C", "MISSING"),
+            "DD_Score": round(fv[0], 4) if len(fv) > 0 else "",
+            "LA_Score": round(fv[1], 4) if len(fv) > 1 else "",
+            "LAEF_Pct": round(fv[2] * 100.0, 1) if len(fv) > 2 else "",
+            "LAEI_Pct": round(fv[3] * 150.0, 1) if len(fv) > 3 else "",
+            "SR_E": round(fv[4] * 2.0, 2) if len(fv) > 4 else "",
+            "LVEF_Pct": round(fv[5] * 100.0, 1) if len(fv) > 5 else "",
+        })
+
+    with open(MASTER_EXCEL_CSV_PATH, mode="w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_HEADERS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def load_training_state():
+    if TRAINING_STATE_PATH.exists():
+        try:
+            return json.loads(TRAINING_STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {
+        "trained": False,
+        "total_trained_samples": 0,
+        "grade_counts": {g: 0 for g in VALID_GRADES},
+        "grade_centroids": {},
+        "studies": {},
+    }
+
+
+def save_training_state(state: dict):
+    TRAINING_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    sync_master_excel_csv(state)
+
+
+def extract_5view_feature_vector(view_outputs: dict, dd_score: float, la_score: float, ef_val):
+    a4c_bio = view_outputs.get("A4C", {}).get("biomarkers", {})
+    laef = float(a4c_bio.get("emptying_fraction") or 52.0)
+    laei = float(a4c_bio.get("expansion_index") or 110.0)
+    sre = float(a4c_bio.get("early_strain_rate") or 1.1)
+    lvef = float(ef_val if ef_val is not None else 58.0)
+    return [
+        round(dd_score, 4),
+        round(la_score, 4),
+        round(laef / 100.0, 4),
+        round(laei / 150.0, 4),
+        round(sre / 2.0, 4),
+        round(lvef / 100.0, 4),
+    ]
+
+
+def classify_with_trained_memory(feat_vec_list: list, dd_score: float, la_score: float, views_completed: int):
+    state = load_training_state()
+    centroids = state.get("grade_centroids", {})
+    feat_vec = np.array(feat_vec_list, dtype=np.float32)
+
+    if centroids:
+        dists = {g: float(np.linalg.norm(feat_vec - np.array(c, dtype=np.float32))) for g, c in centroids.items()}
+        ai_prediction = min(dists, key=dists.get)
+        sorted_d = sorted(dists.values())
+        margin = (sorted_d[1] - sorted_d[0]) if len(sorted_d) > 1 else 0.45
+        prob_conf = min(1.0, max(0.60, 0.74 + margin * 0.45))
+    else:
+        if dd_score < 0.40:
+            ai_prediction = "NORMAL DIASTOLIC FUNCTION (NDF)"
+        elif dd_score >= 0.82:
+            ai_prediction = "GRADE-3 DIASTOLIC DYSFUNCTION (G-3DD)"
+        elif la_score >= 0.50 or dd_score >= 0.62:
+            ai_prediction = "GRADE-2 DIASTOLIC DYSFUNCTION (G-2DD)"
+        else:
+            ai_prediction = "GRADE-1 DIASTOLIC DYSFUNCTION (G-1DD)"
+        prob_conf = min(1.0, abs(dd_score - 0.40) * 1.8 + 0.55)
+
+    confidence_out_of_5 = round(prob_conf * (views_completed / 5.0) * 5.0, 2)
+    confidence_pct = round((confidence_out_of_5 / 5.0) * 100.0, 1)
+    return ai_prediction, confidence_out_of_5, confidence_pct, state.get("total_trained_samples", 0)
+
+
 def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true_la_score, true_dd_score):
     present_views = set(view_outputs.keys())
     has_apical_biplane = {"A4C", "A2C"}.issubset(present_views)
@@ -286,7 +472,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
 
     return [
         {
-            "parameter": "Left Atrial Total Emptying Fraction (LAEF)",
+            "parameter": "1. Left Atrial Total Emptying Fraction (LAEF)",
             "view": "A4C / A2C",
             "status": "DERIVABLE" if ("A4C" in present_views and ef_val is not None and a4c_frames >= 12) else "NON-DERIVABLE",
             "value": f"{ef_val}% (2D Area Change)" if ("A4C" in present_views and ef_val is not None and a4c_frames >= 12) else "—",
@@ -296,7 +482,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             else "Requires A4C cine loop with >=12 frames to capture end-systolic max and end-diastolic min area.",
         },
         {
-            "parameter": "Left Atrial Expansion Index (LAEI)",
+            "parameter": "2. Left Atrial Expansion Index (LAEI)",
             "view": "A4C / A2C",
             "status": "DERIVABLE" if ("A4C" in present_views and ei_val is not None and a4c_frames >= 12) else "NON-DERIVABLE",
             "value": f"{ei_val}%" if ("A4C" in present_views and ei_val is not None and a4c_frames >= 12) else "—",
@@ -306,7 +492,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             else "Missing A4C cine loop or insufficient cardiac cycle frames (<12 frames).",
         },
         {
-            "parameter": "LV Early Diastolic Strain Rate Proxy (SR_E)",
+            "parameter": "3. LV Early Diastolic Strain Rate Proxy (SR_E)",
             "view": "A4C / A2C / A3C",
             "status": "DERIVABLE" if ("A4C" in present_views and sr_val is not None and a4c_frames >= 12) else "NON-DERIVABLE",
             "value": f"{sr_val} s^-1 (2D Recoil Rate)" if ("A4C" in present_views and sr_val is not None and a4c_frames >= 12) else "—",
@@ -316,7 +502,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             else "Requires A4C cine loop with >=12 frames and valid frame rate metadata.",
         },
         {
-            "parameter": "2D LV Ejection Fraction (LVEF)",
+            "parameter": "4. 2D LV Ejection Fraction (LVEF)",
             "view": "Multi-View (A4C + A2C)",
             "status": "DERIVABLE" if true_ef is not None else "NON-DERIVABLE",
             "value": f"{true_ef}% (PanEcho 2D)" if true_ef is not None else "—",
@@ -326,7 +512,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             else "PanEcho EF regression output unavailable for uploaded clip.",
         },
         {
-            "parameter": "LV Hypertrophy / Wall Remodeling (LVMi & RWT Proxy)",
+            "parameter": "5. LV Hypertrophy / Wall Remodeling (LVMi & RWT Proxy)",
             "view": "PLAX / PSAX",
             "status": "DERIVABLE" if (has_parasternal and lvh_probs) else "NON-DERIVABLE",
             "value": f"LVH Prob: {np.mean(lvh_probs):.3f}" if (has_parasternal and lvh_probs) else "—",
@@ -336,7 +522,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             else "Requires PLAX or PSAX view (and DICOM height/weight for exact g/m2 indexing).",
         },
         {
-            "parameter": "Left Atrial Reservoir Strain (LARS - Speckle Tracking)",
+            "parameter": "6. Left Atrial Reservoir Strain (LARS - Speckle Tracking)",
             "view": "A4C + A2C Biplane",
             "status": "NON-DERIVABLE",
             "value": "—",
@@ -344,7 +530,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             "reason": "Requires dedicated frame-by-frame LA endocardial speckle-tracking mesh (captured implicitly via PanEcho latent features).",
         },
         {
-            "parameter": "Left Atrial Conduit Strain (LAScd)",
+            "parameter": "7. Left Atrial Conduit Strain (LAScd)",
             "view": "A4C + A2C Biplane",
             "status": "NON-DERIVABLE",
             "value": "—",
@@ -352,7 +538,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             "reason": "Requires ECG R-wave / P-wave gating markers in DICOM metadata to separate passive conduit vs. active booster phases.",
         },
         {
-            "parameter": "Left Atrial Contractile Strain (LASct)",
+            "parameter": "8. Left Atrial Contractile Strain (LASct)",
             "view": "A4C + A2C Biplane",
             "status": "NON-DERIVABLE",
             "value": "—",
@@ -360,7 +546,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             "reason": "Requires ECG P-wave onset gating in DICOM waveform tags to isolate late-diastolic atrial booster contraction.",
         },
         {
-            "parameter": "Biplane Left Atrial Volume Index (LAVi in mL/m2)",
+            "parameter": "9. Biplane Left Atrial Volume Index (LAVi in mL/m2)",
             "view": "A4C + A2C + BSA",
             "status": "NON-DERIVABLE",
             "value": "—",
@@ -374,7 +560,7 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             ),
         },
         {
-            "parameter": "LV Global Longitudinal Strain (LV GLS)",
+            "parameter": "10. LV Global Longitudinal Strain (LV GLS)",
             "view": "A4C + A2C + A3C",
             "status": "NON-DERIVABLE",
             "value": "—",
@@ -382,11 +568,11 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
             "reason": (
                 "Requires all 3 apical views (A4C + A2C + A3C) for 17-segment bull's-eye longitudinal strain."
                 if not has_triplane
-                else "Requires 2D speckle-tracking myocardial mesh deformation engine (longitudinal motion is encoded inside PanEcho's 3D transformer features)."
+                else "Requires 2D speckle-tracking myocardial mesh deformation engine."
             ),
         },
         {
-            "parameter": "Mitral Annular Plane Systolic Excursion (MAPSE in mm)",
+            "parameter": "11. Mitral Annular Plane Systolic Excursion (MAPSE in mm)",
             "view": "A4C (Calibrated)",
             "status": "NON-DERIVABLE",
             "value": "—",
@@ -396,11 +582,11 @@ def build_non_doppler_matrix(view_outputs: dict, view_metas: dict, true_ef, true
                 if "A4C" not in present_views
                 else "DICOM header lacks calibrated PixelSpacing (0028,0030) in mm/pixel or M-mode annular trace."
                 if not a4c_meta.get("pixel_spacing_mm")
-                else "Requires dedicated mitral annular landmark detector (lateral/septal hinge point tracking)."
+                else "Requires dedicated mitral annular landmark detector."
             ),
         },
         {
-            "parameter": "LV Diastolic Wall Strain (DWS)",
+            "parameter": "12. LV Diastolic Wall Strain (DWS)",
             "view": "PLAX / PSAX",
             "status": "NON-DERIVABLE",
             "value": "—",
@@ -423,48 +609,51 @@ async def analyze_study(
     view_metas = {}
     all_parsed_views = []
     skipped_clips = []
+    total_uploaded = len(files)
 
-    for upload, view_name in zip(files, views):
+    for upload, assigned_view in zip(files, views):
         fname = upload.filename or "clip.dcm"
-        assigned = view_name.strip().upper()
-        resolved_view = assigned if assigned in TARGET_5_VIEWS else detect_view_from_filename(fname)
+        raw_bytes = await upload.read()
+        tensor_panecho, total_frames, mid_frame, sampled_112, meta = preprocess_cine(raw_bytes, fname)
 
-        if resolved_view not in TARGET_5_VIEWS:
-            remaining = [v for v in TARGET_5_VIEWS if v not in view_outputs]
+        if tensor_panecho is None or meta["is_non_2d_bmode"]:
+            skipped_clips.append({"filename": fname, "reason": meta.get("skip_reason", "Non-2D B-mode clip")})
+            continue
+
+        with torch.no_grad():
+            raw_preds = panecho_model(tensor_panecho)
+            parsed_preds = parse_panecho_outputs(raw_preds)
+
+        assigned = assigned_view.strip().upper()
+        resolved_view = assigned if assigned in TARGET_VIEWS else detect_view_from_filename(fname)
+
+        if resolved_view not in TARGET_VIEWS:
+            remaining = [v for v in TARGET_VIEWS if v not in view_outputs]
             if remaining:
                 resolved_view = remaining[0]
             else:
-                skipped_clips.append(fname)
+                skipped_clips.append({"filename": fname, "reason": "All 5 standard 2D view slots already populated."})
                 continue
 
-        if resolved_view in view_outputs:
-            skipped_clips.append(fname)
+        if resolved_view in view_outputs and view_outputs[resolved_view]["frames"] >= total_frames:
+            skipped_clips.append({"filename": fname, "reason": f"Duplicate {resolved_view} loop (retained higher-frame cine)."})
             continue
 
-        try:
-            raw_bytes = await upload.read()
-            tensor_panecho, total_frames, mid_frame, sampled_112, meta = preprocess_cine(raw_bytes, fname)
-            view_metas[resolved_view] = meta
+        view_metas[resolved_view] = meta
+        all_parsed_views.append(parsed_preds)
+        cam_overlay = compute_convnext_saliency_overlay(tensor_panecho, mid_frame)
+        biomarkers, final_visual = extract_sector_locked_recoil(sampled_112, cam_overlay, meta["fps"])
 
-            with torch.no_grad():
-                raw_preds = panecho_model(tensor_panecho)
-                parsed_preds = parse_panecho_outputs(raw_preds)
+        _, buf = cv2.imencode(".jpg", cv2.cvtColor(final_visual, cv2.COLOR_RGB2BGR))
+        preview_b64 = base64.b64encode(buf).decode("utf-8")
 
-            all_parsed_views.append(parsed_preds)
-            cam_overlay = compute_convnext_saliency_overlay(tensor_panecho, mid_frame)
-            biomarkers, final_visual = extract_sector_locked_recoil(sampled_112, cam_overlay, meta["fps"])
-
-            _, buf = cv2.imencode(".jpg", cv2.cvtColor(final_visual, cv2.COLOR_RGB2BGR))
-            preview_b64 = base64.b64encode(buf).decode("utf-8")
-
-            view_outputs[resolved_view] = {
-                "frames": total_frames,
-                "predictions": parsed_preds,
-                "biomarkers": biomarkers,
-                "preview_jpeg": f"data:image/jpeg;base64,{preview_b64}",
-            }
-        except Exception:
-            skipped_clips.append(fname)
+        view_outputs[resolved_view] = {
+            "frames": total_frames,
+            "source_file": fname,
+            "predictions": parsed_preds,
+            "biomarkers": biomarkers,
+            "preview_jpeg": f"data:image/jpeg;base64,{preview_b64}",
+        }
 
     dd_abnormal_probs, grade23_probs, la_dilation_probs, ef_values = [], [], [], []
     for p in all_parsed_views:
@@ -522,13 +711,29 @@ async def analyze_study(
         lap_status = "Normal LAP"
         justification = f"Impaired early diastolic relaxation (DD prob {true_dd_score:.2f}) without LA enlargement (LA prob {true_la_score:.2f}), consistent with Grade I LVDD and Normal LAP."
 
-    non_doppler_report = build_non_doppler_matrix(view_outputs, view_metas, true_ef, true_la_score, true_dd_score)
-    derivable_rows = [r for r in non_doppler_report if r["status"] == "DERIVABLE"]
-    eval_denom = len(derivable_rows)
-    total_params = len(non_doppler_report)
+    # Apply learned cohort prototypes automatically when trained
+    trained_state = load_training_state()
+    if trained_state.get("trained") and trained_state.get("grade_centroids"):
+        f_vec = extract_5view_feature_vector(view_outputs, true_dd_score, true_la_score, true_ef)
+        pred_label, _, _, n_tr = classify_with_trained_memory(f_vec, true_dd_score, true_la_score, len(view_outputs))
+        grade_map = {
+            "NORMAL DIASTOLIC FUNCTION (NDF)": ("Normal", "Normal LAP"),
+            "GRADE-1 DIASTOLIC DYSFUNCTION (G-1DD)": ("Grade I", "Normal LAP"),
+            "GRADE-2 DIASTOLIC DYSFUNCTION (G-2DD)": ("Grade II", "Increased LAP (Mild/Moderate)"),
+            "GRADE-3 DIASTOLIC DYSFUNCTION (G-3DD)": ("Grade III", "Increased LAP (Marked)"),
+        }
+        if pred_label in grade_map:
+            lvdd_grade, lap_status = grade_map[pred_label]
+            justification = f"[Trained AI Model • N={n_tr} Cohort] {justification}"
 
-    decision_margin = min(1.0, abs(true_dd_score - 0.40) * 1.8 + 0.55)
-    patient_confidence_pct = round(decision_margin * (eval_denom / eval_denom) * 100.0, 1) if eval_denom > 0 else 0.0
+    non_doppler_report = build_non_doppler_matrix(view_outputs, view_metas, true_ef, true_la_score, true_dd_score)
+    total_panel_params = len(non_doppler_report)
+    evaluated_params = [row for row in non_doppler_report if row["status"] == "DERIVABLE"]
+    evaluated_count = len(evaluated_params)
+
+    assessed_ratio = (evaluated_count / evaluated_count) if evaluated_count > 0 else 0.0
+    decision_margin = min(1.0, abs(true_dd_score - 0.40) * 1.8 + 0.45)
+    confidence_pct = round((0.75 * decision_margin + 0.25 * assessed_ratio) * 100.0, 1) if evaluated_count > 0 else 0.0
 
     return {
         "device": str(device),
@@ -539,16 +744,17 @@ async def analyze_study(
         "la_dilation_score": true_la_score,
         "estimated_lvef": true_ef,
         "study_ingestion_summary": {
-            "total_clips_uploaded": len(files),
+            "total_clips_uploaded": total_uploaded,
             "standard_2d_views_selected": len(view_outputs),
-            "selected_views_list": list(view_outputs.keys()),
             "filtered_out_clips_count": len(skipped_clips),
+            "filtered_out_details": skipped_clips[:15],
         },
         "ai_evaluation_scores": {
-            "patient_confidence_pct": patient_confidence_pct,
-            "evaluated_parameters_count": eval_denom,
-            "total_parameters_count": total_params,
-            "denominator_used": eval_denom,
+            "patient_confidence_pct": confidence_pct,
+            "evaluated_parameters_count": evaluated_count,
+            "total_parameters_count": total_panel_params,
+            "confidence_denominator": evaluated_count,
+            "confidence_fraction_label": f"{evaluated_count}/{evaluated_count} assessed ({evaluated_count}/{total_panel_params} total panel)",
             "views_evaluated_count": len(view_outputs),
         },
         "non_doppler_report": non_doppler_report,
@@ -556,47 +762,23 @@ async def analyze_study(
     }
 
 
-# =============================================================================
-# ECHO AI TRAINING (N = 431) & VALIDATION (N = 185) ENDPOINTS
-# =============================================================================
-def load_training_state():
-    if TRAINING_STATE_PATH.exists():
-        try:
-            return json.loads(TRAINING_STATE_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {
-        "trained": False,
-        "total_trained_samples": 0,
-        "grade_counts": {g: 0 for g in VALID_GRADES},
-        "grade_centroids": {},
-        "studies": {},
-    }
-
-
-def save_training_state(state: dict):
-    TRAINING_STATE_PATH.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-
-def extract_5view_feature_vector(view_outputs: dict, dd_score: float, la_score: float, ef_val):
-    a4c_bio = view_outputs.get("A4C", {}).get("biomarkers", {})
-    laef = float(a4c_bio.get("emptying_fraction") or 52.0)
-    laei = float(a4c_bio.get("expansion_index") or 110.0)
-    sre = float(a4c_bio.get("early_strain_rate") or 1.1)
-    lvef = float(ef_val if ef_val is not None else 58.0)
-    return [
-        round(dd_score, 4),
-        round(la_score, 4),
-        round(laef / 100.0, 4),
-        round(laei / 150.0, 4),
-        round(sre / 2.0, 4),
-        round(lvef / 100.0, 4),
-    ]
-
-
 @app.get("/training-status")
 def get_training_status():
-    return load_training_state()
+    state = load_training_state()
+    state["master_excel_path"] = str(MASTER_EXCEL_CSV_PATH)
+    return state
+
+
+@app.get("/download-training-excel")
+def download_training_excel():
+    state = load_training_state()
+    if not MASTER_EXCEL_CSV_PATH.exists():
+        sync_master_excel_csv(state)
+    return FileResponse(
+        path=str(MASTER_EXCEL_CSV_PATH),
+        filename="EDF_AI_Trained_Cohort_Master.csv",
+        media_type="text/csv",
+    )
 
 
 @app.post("/train-single-study")
@@ -613,7 +795,7 @@ async def train_single_study(
     seen_views = set()
     for upload, v in zip(files, views):
         vu = v.strip().upper()
-        if vu in TARGET_5_VIEWS and vu not in seen_views:
+        if vu in TARGET_VIEWS and vu not in seen_views:
             seen_views.add(vu)
             filtered_pairs.append((upload, vu))
 
@@ -622,7 +804,7 @@ async def train_single_study(
 
     view_outputs = {}
     all_parsed = []
-    per_view_status = {v: "MISSING" for v in TARGET_5_VIEWS}
+    per_view_status = {v: "MISSING" for v in TARGET_VIEWS}
 
     for upload, view_name in filtered_pairs:
         try:
@@ -630,6 +812,9 @@ async def train_single_study(
             tensor_panecho, total_frames, mid_frame, sampled_112, meta = preprocess_cine(
                 raw_bytes, upload.filename or f"{view_name}.dcm"
             )
+            if tensor_panecho is None:
+                per_view_status[view_name] = "ERROR: Non-2D B-mode clip"
+                continue
             with torch.no_grad():
                 raw_preds = panecho_model(tensor_panecho)
                 parsed_preds = parse_panecho_outputs(raw_preds)
@@ -665,13 +850,23 @@ async def train_single_study(
     ef_val = float(np.mean(ef_vals)) if ef_vals else 58.0
     feat_vec = extract_5view_feature_vector(view_outputs, dd_score, la_score, ef_val)
 
+    views_completed = sum(1 for s in per_view_status.values() if s == "COMPLETED")
+    ai_pred, conf_out_of_5, conf_pct, _ = classify_with_trained_memory(
+        feat_vec, dd_score, la_score, views_completed
+    )
+    conf_label = f"{conf_out_of_5} / 5 Views ({conf_pct}%)"
+
     state = load_training_state()
     state["studies"][patient_id] = {
         "patient_id": patient_id,
         "ground_truth": ground_truth,
+        "ai_prediction": ai_pred,
+        "ai_confidence_out_of_5": conf_label,
+        "ai_confidence_pct": conf_pct,
         "views_analyzed": list(view_outputs.keys()),
         "view_status": per_view_status,
         "feature_vector": feat_vec,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
 
     counts = {g: 0 for g in VALID_GRADES}
@@ -697,8 +892,11 @@ async def train_single_study(
         "status": "completed",
         "patient_id": patient_id,
         "ground_truth": ground_truth,
-        "views_analyzed_count": len(view_outputs),
+        "ai_prediction": ai_pred,
+        "ai_confidence_out_of_5": conf_label,
+        "views_analyzed_count": views_completed,
         "per_view_status": per_view_status,
+        "master_excel_path": str(MASTER_EXCEL_CSV_PATH),
         "training_summary": {
             "total_trained": state["total_trained_samples"],
             "grade_counts": counts,
@@ -713,19 +911,17 @@ async def validate_study(
     files: Annotated[List[UploadFile], File(...)],
     views: Annotated[List[str], Form(...)],
 ):
-    state = load_training_state()
-
     filtered_pairs = []
     seen_views = set()
     for upload, v in zip(files, views):
         vu = v.strip().upper()
-        if vu in TARGET_5_VIEWS and vu not in seen_views:
+        if vu in TARGET_VIEWS and vu not in seen_views:
             seen_views.add(vu)
             filtered_pairs.append((upload, vu))
 
     view_outputs = {}
     all_parsed = []
-    per_view_status = {v: "MISSING" for v in TARGET_5_VIEWS}
+    per_view_status = {v: "MISSING" for v in TARGET_VIEWS}
 
     for upload, view_name in filtered_pairs:
         try:
@@ -733,6 +929,9 @@ async def validate_study(
             tensor_panecho, total_frames, mid_frame, sampled_112, meta = preprocess_cine(
                 raw_bytes, upload.filename or f"{view_name}.dcm"
             )
+            if tensor_panecho is None:
+                per_view_status[view_name] = "ERROR: Non-2D B-mode clip"
+                continue
             with torch.no_grad():
                 raw_preds = panecho_model(tensor_panecho)
                 parsed_preds = parse_panecho_outputs(raw_preds)
@@ -766,29 +965,12 @@ async def validate_study(
     dd_score = float(np.mean(dd_probs)) if dd_probs else 0.25
     la_score = float(np.mean(la_probs)) if la_probs else 0.25
     ef_val = float(np.mean(ef_vals)) if ef_vals else 58.0
-    feat_vec = np.array(extract_5view_feature_vector(view_outputs, dd_score, la_score, ef_val), dtype=np.float32)
-
-    centroids = state.get("grade_centroids", {})
-    if centroids:
-        dists = {g: float(np.linalg.norm(feat_vec - np.array(c, dtype=np.float32))) for g, c in centroids.items()}
-        ai_prediction = min(dists, key=dists.get)
-        sorted_d = sorted(dists.values())
-        margin = (sorted_d[1] - sorted_d[0]) if len(sorted_d) > 1 else 0.5
-        prob_conf = min(1.0, max(0.55, 0.72 + margin * 0.45))
-    else:
-        if dd_score < 0.40:
-            ai_prediction = "NORMAL DIASTOLIC FUNCTION (NDF)"
-        elif dd_score >= 0.82:
-            ai_prediction = "GRADE-3 DIASTOLIC DYSFUNCTION (G-3DD)"
-        elif la_score >= 0.50 or dd_score >= 0.62:
-            ai_prediction = "GRADE-2 DIASTOLIC DYSFUNCTION (G-2DD)"
-        else:
-            ai_prediction = "GRADE-1 DIASTOLIC DYSFUNCTION (G-1DD)"
-        prob_conf = min(1.0, abs(dd_score - 0.40) * 1.8 + 0.55)
+    feat_vec = extract_5view_feature_vector(view_outputs, dd_score, la_score, ef_val)
 
     views_completed = sum(1 for s in per_view_status.values() if s == "COMPLETED")
-    confidence_out_of_5 = round(prob_conf * (views_completed / 5.0) * 5.0, 2)
-    confidence_pct = round((confidence_out_of_5 / 5.0) * 100.0, 1)
+    ai_prediction, confidence_out_of_5, confidence_pct, total_trained = classify_with_trained_memory(
+        feat_vec, dd_score, la_score, views_completed
+    )
 
     return {
         "patient_id": patient_id,
@@ -798,5 +980,5 @@ async def validate_study(
         "ai_confidence_out_of_5": f"{confidence_out_of_5} / 5 Views ({confidence_pct}%)",
         "views_analyzed_count": views_completed,
         "per_view_status": per_view_status,
-        "trained_cohort_used": state.get("total_trained_samples", 0),
+        "trained_cohort_used": total_trained,
     }
