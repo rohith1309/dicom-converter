@@ -86,17 +86,13 @@ export default function EchoDiastolicFunctionApp() {
   const [validationResults, setValidationResults] = useState([]);
   const [persistedTrainedCount, setPersistedTrainedCount] = useState(0);
 
-  // Live Floating Screen Processing Overlay State
-  const [isLiveProcessing, setIsLiveProcessing] = useState(false);
-  const [livePatientId, setLivePatientId] = useState('');
-  const [liveBatchProgress, setLiveBatchProgress] = useState({ current: 0, total: 0 });
-  const [liveViewStates, setLiveViewStates] = useState({
-    PLAX: 'IDLE',
-    PSAX: 'IDLE',
-    A4C: 'IDLE',
-    A2C: 'IDLE',
-    A3C: 'IDLE',
-  });
+  // Inline Realistic Cohort Progress & Expandable Single-Patient View Inspector (for 50+ records)
+  const [isLiveRunning, setIsLiveRunning] = useState(false);
+  const [activePatientId, setActivePatientId] = useState('');
+  const [expandedPatientIds, setExpandedPatientIds] = useState({});
+  const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL'); // 'ALL' | 'DONE' | 'PROCESSING' | 'ERROR' | 'WAITING'
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   const multiInputRef = useRef(null);
   const uniInputRef = useRef(null);
@@ -117,7 +113,23 @@ export default function EchoDiastolicFunctionApp() {
       .catch(() => null);
   }, [backendBase]);
 
-  // Remove Handlers for Subgroups & Individual Patient Studies
+  // Live elapsed timer during cohort processing
+  useEffect(() => {
+    if (!isLiveRunning) return;
+    const start = Date.now() - elapsedSeconds * 1000;
+    const timer = setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - start) / 1000));
+    }, 500);
+    return () => clearInterval(timer);
+  }, [isLiveRunning]);
+
+  const toggleExpandPatient = (patientId) => {
+    setExpandedPatientIds((prev) => ({
+      ...prev,
+      [patientId]: !prev[patientId],
+    }));
+  };
+
   const removeTrainingStudy = (patientId) => {
     setTrainingStudies((prev) => prev.filter((item) => item.patientId !== patientId));
   };
@@ -305,16 +317,20 @@ export default function EchoDiastolicFunctionApp() {
       }
 
       const viewAuditString = STANDARD_VIEWS.map((v) => (viewFiles[v] ? v : `${v}-MISSING`)).join(', ');
+      const availableCount = STANDARD_VIEWS.filter((v) => Boolean(viewFiles[v])).length;
 
       return {
         patientId,
         groundTruth: assignedGT,
         viewFiles,
+        availableCount,
         viewAuditString,
+        overallStatus: 'WAITING', // 'WAITING' | 'PROCESSING' | 'DONE' | 'ERROR'
         viewStatuses: STANDARD_VIEWS.reduce((acc, v) => {
-          acc[v] = viewFiles[v] ? 'READY' : 'MISSING';
+          acc[v] = viewFiles[v] ? 'WAITING' : 'MISSING';
           return acc;
         }, {}),
+        viewErrors: {},
         trained: false,
         confidenceScore: '—',
       };
@@ -354,19 +370,24 @@ export default function EchoDiastolicFunctionApp() {
     const targets = queue.length > 0 ? queue : trainingStudies;
     if (!targets.length) return;
 
-    setIsLiveProcessing(true);
-    setLiveBatchProgress({ current: 0, total: targets.length });
+    setElapsedSeconds(0);
+    setIsLiveRunning(true);
 
     for (let i = 0; i < targets.length; i++) {
       const study = targets[i];
-      setLivePatientId(study.patientId);
-      setLiveBatchProgress({ current: i + 1, total: targets.length });
+      setActivePatientId(study.patientId);
 
-      const initialLive = {};
-      STANDARD_VIEWS.forEach((v) => {
-        initialLive[v] = study.viewFiles[v] ? 'PROCESSING' : 'MISSING';
-      });
-      setLiveViewStates({ ...initialLive });
+      // Mark active patient as PROCESSING and set each available view to PROCESSING
+      setTrainingStudies((prev) =>
+        prev.map((item) => {
+          if (item.patientId !== study.patientId) return item;
+          const procViews = {};
+          STANDARD_VIEWS.forEach((v) => {
+            procViews[v] = item.viewFiles[v] ? 'PROCESSING' : 'MISSING';
+          });
+          return { ...item, overallStatus: 'PROCESSING', viewStatuses: procViews };
+        })
+      );
 
       const formData = new FormData();
       formData.append('patient_id', study.patientId);
@@ -384,27 +405,39 @@ export default function EchoDiastolicFunctionApp() {
           method: 'POST',
           body: formData,
         });
+        if (!res.ok) throw new Error(`Backend HTTP ${res.status}`);
         const data = await res.json();
 
         const updatedStatuses = {};
+        let hasAnyError = false;
+        let completedAny = false;
+
         STANDARD_VIEWS.forEach((v) => {
           const backendSt = data?.per_view_status?.[v];
-          if (!study.viewFiles[v]) updatedStatuses[v] = 'MISSING';
-          else if (backendSt === 'COMPLETED') updatedStatuses[v] = 'COMPLETED';
-          else updatedStatuses[v] = 'ERROR';
+          if (!study.viewFiles[v]) {
+            updatedStatuses[v] = 'MISSING';
+          } else if (backendSt === 'COMPLETED') {
+            updatedStatuses[v] = 'COMPLETED';
+            completedAny = true;
+          } else {
+            updatedStatuses[v] = 'ERROR';
+            hasAnyError = true;
+          }
         });
 
-        setLiveViewStates(updatedStatuses);
         if (data?.training_summary?.total_trained) {
           setPersistedTrainedCount(data.training_summary.total_trained);
         }
+
         setTrainingStudies((prev) =>
           prev.map((item) =>
             item.patientId === study.patientId
               ? {
                   ...item,
+                  overallStatus: hasAnyError && !completedAny ? 'ERROR' : 'DONE',
                   viewStatuses: updatedStatuses,
-                  trained: data.status === 'completed',
+                  viewErrors: data?.per_view_errors || {},
+                  trained: completedAny,
                   confidenceScore: data.ai_confidence_out_of_5 || '—',
                 }
               : item
@@ -412,34 +445,55 @@ export default function EchoDiastolicFunctionApp() {
         );
       } catch (err) {
         const errStatuses = {};
+        const errReasons = {};
         STANDARD_VIEWS.forEach((v) => {
-          errStatuses[v] = study.viewFiles[v] ? 'ERROR' : 'MISSING';
+          if (study.viewFiles[v]) {
+            errStatuses[v] = 'ERROR';
+            errReasons[v] = err.message;
+          } else {
+            errStatuses[v] = 'MISSING';
+          }
         });
-        setLiveViewStates(errStatuses);
+        setTrainingStudies((prev) =>
+          prev.map((item) =>
+            item.patientId === study.patientId
+              ? {
+                  ...item,
+                  overallStatus: 'ERROR',
+                  viewStatuses: errStatuses,
+                  viewErrors: errReasons,
+                  trained: false,
+                }
+              : item
+          )
+        );
       }
-
-      await new Promise((r) => setTimeout(r, 450));
     }
 
-    setIsLiveProcessing(false);
+    setActivePatientId('');
+    setIsLiveRunning(false);
   };
 
   const runBatchValidation = async () => {
     if (!validationStudies.length) return;
-    setIsLiveProcessing(true);
-    setLiveBatchProgress({ current: 0, total: validationStudies.length });
+    setElapsedSeconds(0);
+    setIsLiveRunning(true);
 
     const outRows = [];
     for (let i = 0; i < validationStudies.length; i++) {
       const study = validationStudies[i];
-      setLivePatientId(study.patientId);
-      setLiveBatchProgress({ current: i + 1, total: validationStudies.length });
+      setActivePatientId(study.patientId);
 
-      const initialLive = {};
-      STANDARD_VIEWS.forEach((v) => {
-        initialLive[v] = study.viewFiles[v] ? 'PROCESSING' : 'MISSING';
-      });
-      setLiveViewStates({ ...initialLive });
+      setValidationStudies((prev) =>
+        prev.map((item) => {
+          if (item.patientId !== study.patientId) return item;
+          const procViews = {};
+          STANDARD_VIEWS.forEach((v) => {
+            procViews[v] = item.viewFiles[v] ? 'PROCESSING' : 'MISSING';
+          });
+          return { ...item, overallStatus: 'PROCESSING', viewStatuses: procViews };
+        })
+      );
 
       const formData = new FormData();
       formData.append('patient_id', study.patientId);
@@ -456,16 +510,34 @@ export default function EchoDiastolicFunctionApp() {
           method: 'POST',
           body: formData,
         });
+        if (!res.ok) throw new Error(`Backend HTTP ${res.status}`);
         const data = await res.json();
 
         const updatedStatuses = {};
+        let completedAny = false;
         STANDARD_VIEWS.forEach((v) => {
           const st = data?.per_view_status?.[v];
           if (!study.viewFiles[v]) updatedStatuses[v] = 'MISSING';
-          else if (st === 'COMPLETED') updatedStatuses[v] = 'COMPLETED';
-          else updatedStatuses[v] = 'ERROR';
+          else if (st === 'COMPLETED') {
+            updatedStatuses[v] = 'COMPLETED';
+            completedAny = true;
+          } else {
+            updatedStatuses[v] = 'ERROR';
+          }
         });
-        setLiveViewStates(updatedStatuses);
+
+        setValidationStudies((prev) =>
+          prev.map((item) =>
+            item.patientId === study.patientId
+              ? {
+                  ...item,
+                  overallStatus: completedAny ? 'DONE' : 'ERROR',
+                  viewStatuses: updatedStatuses,
+                  viewErrors: data?.per_view_errors || {},
+                }
+              : item
+          )
+        );
 
         outRows.push({
           patientId: study.patientId,
@@ -474,9 +546,23 @@ export default function EchoDiastolicFunctionApp() {
           confidenceScore: data.ai_confidence_out_of_5,
           isMatch: data.is_match,
           viewAudit: study.viewAuditString,
+          viewStatuses: updatedStatuses,
+          viewErrors: data?.per_view_errors || {},
         });
         setValidationResults([...outRows]);
       } catch (err) {
+        const errStatuses = {};
+        STANDARD_VIEWS.forEach((v) => {
+          errStatuses[v] = study.viewFiles[v] ? 'ERROR' : 'MISSING';
+        });
+        setValidationStudies((prev) =>
+          prev.map((item) =>
+            item.patientId === study.patientId
+              ? { ...item, overallStatus: 'ERROR', viewStatuses: errStatuses }
+              : item
+          )
+        );
+
         outRows.push({
           patientId: study.patientId,
           groundTruth: study.groundTruth,
@@ -484,31 +570,38 @@ export default function EchoDiastolicFunctionApp() {
           confidenceScore: '0 / 5 Views (0%)',
           isMatch: false,
           viewAudit: study.viewAuditString,
+          viewStatuses: errStatuses,
+          viewErrors: {},
         });
         setValidationResults([...outRows]);
       }
-
-      await new Promise((r) => setTimeout(r, 350));
     }
 
-    setIsLiveProcessing(false);
+    setActivePatientId('');
+    setIsLiveRunning(false);
   };
 
-  const getStatusBadgeStyle = (status) => {
-    if (status === 'PROCESSING') {
-      return { backgroundColor: '#dbeafe', color: '#1d4ed8', border: '1px solid #60a5fa', label: 'PROCESSING...' };
-    }
-    if (status === 'COMPLETED') {
-      return { backgroundColor: '#dcfce7', color: '#15803d', border: '1px solid #4ade80', label: 'COMPLETED' };
-    }
-    if (status === 'ERROR') {
-      return { backgroundColor: '#fee2e2', color: '#b91c1c', border: '1px solid #f87171', label: 'ERROR' };
-    }
-    if (status === 'READY') {
-      return { backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1', label: 'QUEUED (5-VIEW)' };
-    }
-    return { backgroundColor: '#fef3c7', color: '#92400e', border: '1px solid #fcd34d', label: 'MISSING' };
-  };
+  // Compute Cohort Progress Telemetry Metrics (for active cohortMode)
+  const activeCohortList = cohortMode === 'train' ? trainingStudies : validationStudies;
+  const totalCohortPatients = activeCohortList.length;
+  const doneCohortPatients = activeCohortList.filter((s) => s.overallStatus === 'DONE').length;
+  const errorCohortPatients = activeCohortList.filter((s) => s.overallStatus === 'ERROR').length;
+  const totalViewsAvailable = activeCohortList.reduce((sum, s) => sum + s.availableCount, 0);
+  const completedViewsCount = activeCohortList.reduce(
+    (sum, s) => sum + Object.values(s.viewStatuses).filter((st) => st === 'COMPLETED').length,
+    0
+  );
+  const cohortPct = totalCohortPatients > 0 ? Math.round(((doneCohortPatients + errorCohortPatients) / totalCohortPatients) * 100) : 0;
+
+  // Filtered Patient List (supports 50+ patients via Search & Status Filter)
+  const filteredCohortStudies = activeCohortList.filter((st) => {
+    const matchesSearch =
+      !searchQuery.trim() ||
+      st.patientId.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      st.groundTruth.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesStatus = statusFilter === 'ALL' || st.overallStatus === statusFilter;
+    return matchesSearch && matchesStatus;
+  });
 
   const countsByGrade = GRADE_OPTIONS.reduce((acc, g) => {
     acc[g.short] = trainingStudies.filter((s) => s.groundTruth === g.label).length;
@@ -709,14 +802,14 @@ export default function EchoDiastolicFunctionApp() {
         }}
       >
         {activeNav === 'training' ? (
-          <div style={{ display: 'grid', gridTemplateColumns: '360px minmax(0, 1fr)', gap: 22, alignItems: 'start' }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '350px minmax(0, 1fr)', gap: 22, alignItems: 'start' }}>
             {/* Left-Side Banner: Grade Subgroups (NDF, G-1DD, G-2DD, G-3DD) + Remove Option */}
             <aside style={{ backgroundColor: '#ffffff', borderRadius: 14, border: '1px solid #cbd5e1', padding: 18, boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
               <div style={{ fontSize: 13, fontWeight: 800, color: '#0f172a', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
                 Training Cohort Upload Tracker
               </div>
               <div style={{ fontSize: 12, color: '#475569', marginTop: 4 }}>
-                Session Staged: <strong>{trainingStudies.length} / 431</strong> • Saved in Master Excel: <strong>{persistedTrainedCount}</strong>
+                Session Staged: <strong>{trainingStudies.length} / 431</strong> • Master Excel Rows: <strong>{persistedTrainedCount}</strong>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
@@ -808,7 +901,6 @@ export default function EchoDiastolicFunctionApp() {
                             </span>
                             <button
                               onClick={() => removeTrainingStudy(st.patientId)}
-                              title={`Remove ${st.patientId}`}
                               style={{
                                 padding: '2px 7px',
                                 borderRadius: 5,
@@ -834,8 +926,9 @@ export default function EchoDiastolicFunctionApp() {
               </div>
             </aside>
 
-            {/* Right-Side Training (N = 431) & Validation (N = 185) Main Panel */}
+            {/* Right-Side Cohort Engine Workspace */}
             <section style={{ backgroundColor: '#ffffff', borderRadius: 14, border: '1px solid #cbd5e1', padding: 24, boxShadow: '0 2px 6px rgba(0,0,0,0.04)' }}>
+              {/* Header & Cohort Mode Switch */}
               <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, borderBottom: '1px solid #e2e8f0', paddingBottom: 16 }}>
                 <div>
                   <h2 style={{ margin: 0, fontSize: 21, fontWeight: 800, color: '#0f172a' }}>
@@ -844,7 +937,7 @@ export default function EchoDiastolicFunctionApp() {
                       : `Echo AI Validation — Holdout Set (N = 185 | Uploaded: ${validationStudies.length} / 185)`}
                   </h2>
                   <p style={{ margin: '5px 0 0 0', fontSize: 13, color: '#475569' }}>
-                    Strictly analyzes 5 standard 2D views (PLAX, PSAX, A4C, A2C, A3C) and appends all trained records into a single Master Excel (.csv) file.
+                    5-View Doppler-Free Engine (PLAX • PSAX • A4C • A2C • A3C) with live patient-level pipeline inspection and cumulative Excel sync.
                   </p>
                 </div>
 
@@ -882,6 +975,7 @@ export default function EchoDiastolicFunctionApp() {
                 </div>
               </div>
 
+              {/* Ground Truth Dropdown & Batch Folder Uploader */}
               <div style={{ marginTop: 18, display: 'grid', gridTemplateColumns: 'minmax(280px, 1.2fr) minmax(240px, 1fr)', gap: 16, alignItems: 'end', backgroundColor: '#f8fafc', padding: 16, borderRadius: 12, border: '1px solid #e2e8f0' }}>
                 <div>
                   <label style={{ display: 'block', fontSize: 12.5, fontWeight: 800, color: '#0f172a', marginBottom: 6 }}>
@@ -938,316 +1032,395 @@ export default function EchoDiastolicFunctionApp() {
                 </div>
               </div>
 
-              {cohortMode === 'train' && (
-                <div style={{ marginTop: 20 }}>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 14 }}>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: '#0f172a' }}>
-                      Staged Training Studies: {trainingStudies.length} / 431
+              {/* =================================================================== */}
+              {/* REALISTIC INLINE COHORT TELEMETRY & PROGRESS BAR (FOR 50+ STUDIES)  */}
+              {/* =================================================================== */}
+              {totalCohortPatients > 0 && (
+                <div style={{ marginTop: 20, backgroundColor: '#f8fafc', borderRadius: 12, border: '1px solid #cbd5e1', padding: 18 }}>
+                  {/* 4 Metric Tiles + Action Buttons */}
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 16 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14 }}>
+                      <div style={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 16px', minWidth: 110 }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b' }}>Patients</div>
+                        <div style={{ fontSize: 20, fontWeight: 800, color: '#0f172a', marginTop: 2 }}>
+                          {doneCohortPatients} / {totalCohortPatients}
+                        </div>
+                      </div>
+
+                      <div style={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 16px', minWidth: 110 }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b' }}>5-Views Done</div>
+                        <div style={{ fontSize: 20, fontWeight: 800, color: '#0f172a', marginTop: 2 }}>
+                          {completedViewsCount} / {totalViewsAvailable}
+                        </div>
+                      </div>
+
+                      <div style={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 16px', minWidth: 95 }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b' }}>Errors</div>
+                        <div style={{ fontSize: 20, fontWeight: 800, color: errorCohortPatients > 0 ? '#dc2626' : '#0f172a', marginTop: 2 }}>
+                          {errorCohortPatients}
+                        </div>
+                      </div>
+
+                      <div style={{ backgroundColor: '#ffffff', border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 16px', minWidth: 95 }}>
+                        <div style={{ fontSize: 11, fontWeight: 700, color: '#64748b' }}>Elapsed</div>
+                        <div style={{ fontSize: 20, fontWeight: 800, color: '#0f172a', marginTop: 2 }}>
+                          {elapsedSeconds}s
+                        </div>
+                      </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 10 }}>
-                      <a
-                        href={`${backendBase}/download-training-excel`}
-                        target="_blank"
-                        rel="noreferrer"
-                        style={{
-                          padding: '11px 16px',
-                          borderRadius: 8,
-                          border: '1px solid #0284c7',
-                          backgroundColor: '#f0f9ff',
-                          color: '#0369a1',
-                          fontWeight: 800,
-                          fontSize: 13,
-                          textDecoration: 'none',
-                        }}
-                      >
-                        Download Master Excel (.csv)
-                      </a>
+
+                    {/* Run & Export Actions */}
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                      {cohortMode === 'train' && (
+                        <a
+                          href={`${backendBase}/download-training-excel`}
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{
+                            padding: '11px 16px',
+                            borderRadius: 8,
+                            border: '1px solid #0284c7',
+                            backgroundColor: '#ffffff',
+                            color: '#0369a1',
+                            fontWeight: 800,
+                            fontSize: 13,
+                            textDecoration: 'none',
+                          }}
+                        >
+                          Download Master Excel (.csv)
+                        </a>
+                      )}
                       <button
-                        onClick={runBatchTraining}
-                        disabled={isLiveProcessing || trainingStudies.length === 0}
+                        onClick={cohortMode === 'train' ? runBatchTraining : runBatchValidation}
+                        disabled={isLiveRunning}
                         style={{
                           padding: '11px 22px',
                           borderRadius: 8,
                           border: 'none',
-                          backgroundColor: isLiveProcessing || trainingStudies.length === 0 ? '#94a3b8' : '#15803d',
+                          backgroundColor: isLiveRunning ? '#94a3b8' : cohortMode === 'train' ? '#15803d' : '#0284c7',
                           color: '#ffffff',
                           fontWeight: 800,
                           fontSize: 13.5,
-                          cursor: isLiveProcessing || trainingStudies.length === 0 ? 'not-allowed' : 'pointer',
+                          cursor: isLiveRunning ? 'not-allowed' : 'pointer',
                         }}
                       >
-                        {isLiveProcessing ? 'Training in Progress...' : `Train AI on All Staged Samples (${trainingStudies.length})`}
+                        {isLiveRunning
+                          ? 'Processing Cohort...'
+                          : cohortMode === 'train'
+                          ? `Train AI on Staged Samples (${trainingStudies.length})`
+                          : `Evaluate Validation Samples (${validationStudies.length})`}
                       </button>
                     </div>
                   </div>
 
-                  {trainingStudies.length > 0 && (
-                    <div style={{ overflowX: 'auto' }}>
-                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
-                        <thead>
-                          <tr style={{ backgroundColor: '#f1f5f9', textAlign: 'left', color: '#334155' }}>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Patient ID</th>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Ground Truth</th>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>5-View Analysis Status (PLAX • PSAX • A4C • A2C • A3C)</th>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>AI Trained &amp; Confidence Score</th>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1', textAlign: 'right' }}>Action</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {trainingStudies.map((st) => (
-                            <tr key={st.patientId} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                              <td style={{ padding: '10px', fontWeight: 700 }}>{st.patientId}</td>
-                              <td style={{ padding: '10px', fontWeight: 600, color: '#0369a1' }}>{st.groundTruth}</td>
-                              <td style={{ padding: '10px' }}>
-                                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                                  {STANDARD_VIEWS.map((v) => {
-                                    const badge = getStatusBadgeStyle(st.viewStatuses[v]);
-                                    return (
-                                      <span
-                                        key={v}
-                                        style={{
-                                          padding: '3px 8px',
-                                          borderRadius: 6,
-                                          fontSize: 11,
-                                          fontWeight: 700,
-                                          backgroundColor: badge.backgroundColor,
-                                          color: badge.color,
-                                          border: badge.border,
-                                        }}
-                                      >
-                                        {v}: {badge.label}
-                                      </span>
-                                    );
-                                  })}
-                                </div>
-                              </td>
-                              <td style={{ padding: '10px', fontWeight: 800, color: st.trained ? '#15803d' : '#64748b' }}>
-                                {st.trained ? `TRAINED • ${st.confidenceScore}` : 'PENDING TRAINING'}
-                              </td>
-                              <td style={{ padding: '10px', textAlign: 'right' }}>
-                                <button
-                                  onClick={() => removeTrainingStudy(st.patientId)}
-                                  disabled={isLiveProcessing}
-                                  style={{
-                                    padding: '5px 10px',
-                                    borderRadius: 6,
-                                    border: '1px solid #fca5a5',
-                                    backgroundColor: '#fef2f2',
-                                    color: '#b91c1c',
-                                    fontSize: 11.5,
-                                    fontWeight: 700,
-                                    cursor: isLiveProcessing ? 'not-allowed' : 'pointer',
-                                  }}
-                                >
-                                  Remove
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                  {/* Segmented Cohort Progress Bar (Green = Done, Blue = Processing, Red = Error, Gray = Waiting) */}
+                  <div style={{ marginTop: 16 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                      <span>Cohort progress</span>
+                      <span>
+                        {doneCohortPatients} of {totalCohortPatients} patients • {completedViewsCount} of {totalViewsAvailable} views • {cohortPct}% complete
+                      </span>
                     </div>
-                  )}
+
+                    <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.min(totalCohortPatients, 60)}, 1fr)`, gap: 3, height: 14, backgroundColor: '#e2e8f0', padding: 3, borderRadius: 7 }}>
+                      {activeCohortList.slice(0, 60).map((st) => {
+                        let segColor = '#cbd5e1'; // waiting
+                        if (st.overallStatus === 'DONE') segColor = '#16a34a';
+                        else if (st.overallStatus === 'PROCESSING') segColor = '#2563eb';
+                        else if (st.overallStatus === 'ERROR') segColor = '#dc2626';
+                        return <div key={st.patientId} title={`${st.patientId}: ${st.overallStatus}`} style={{ backgroundColor: segColor, borderRadius: 3 }} />;
+                      })}
+                    </div>
+
+                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', marginTop: 8, fontSize: 11.5, color: '#475569' }}>
+                      <div style={{ display: 'flex', gap: 14 }}>
+                        <span><span style={{ display: 'inline-block', width: 9, height: 9, borderRadius: 2, backgroundColor: '#16a34a', marginRight: 5 }} />done</span>
+                        <span><span style={{ display: 'inline-block', width: 9, height: 9, borderRadius: 2, backgroundColor: '#2563eb', marginRight: 5 }} />processing</span>
+                        <span><span style={{ display: 'inline-block', width: 9, height: 9, borderRadius: 2, backgroundColor: '#dc2626', marginRight: 5 }} />error</span>
+                        <span><span style={{ display: 'inline-block', width: 9, height: 9, borderRadius: 2, backgroundColor: '#cbd5e1', marginRight: 5 }} />waiting</span>
+                      </div>
+                      <div style={{ fontWeight: 700, color: isLiveRunning ? '#1d4ed8' : '#475569' }}>
+                        {isLiveRunning && activePatientId
+                          ? `Now: Processing — ${activePatientId} (PLAX • PSAX • A4C • A2C • A3C)`
+                          : 'Click any patient row below to expand 5-view status (✓ / ✕)'}
+                      </div>
+                    </div>
+                  </div>
                 </div>
               )}
 
-              {cohortMode === 'validate' && (
-                <div style={{ marginTop: 20 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-                    <div style={{ fontSize: 14, fontWeight: 700, color: '#0f172a' }}>
-                      Validation Cohort Studies: {validationStudies.length} / 185
-                    </div>
-                    <button
-                      onClick={runBatchValidation}
-                      disabled={isLiveProcessing || validationStudies.length === 0}
+              {/* =================================================================== */}
+              {/* EXPANDABLE PATIENT ACCORDION LIST (SEARCH & FILTER FOR 50+ RECORDS) */}
+              {/* =================================================================== */}
+              {totalCohortPatients > 0 && (
+                <div style={{ marginTop: 18 }}>
+                  {/* Search & Status Filter Controls for 50+ Patients */}
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+                    <input
+                      type="text"
+                      placeholder="Search patient ID or ground truth..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
                       style={{
-                        padding: '11px 22px',
+                        padding: '8px 12px',
                         borderRadius: 8,
-                        border: 'none',
-                        backgroundColor: isLiveProcessing || validationStudies.length === 0 ? '#94a3b8' : '#0284c7',
-                        color: '#ffffff',
-                        fontWeight: 800,
-                        fontSize: 13.5,
-                        cursor: isLiveProcessing || validationStudies.length === 0 ? 'not-allowed' : 'pointer',
+                        border: '1px solid #cbd5e1',
+                        fontSize: 13,
+                        minWidth: 250,
                       }}
-                    >
-                      {isLiveProcessing ? 'Validating Studies...' : `Evaluate Validation Samples (${validationStudies.length})`}
-                    </button>
-                  </div>
+                    />
 
-                  {validationStudies.length > 0 && validationResults.length === 0 && (
-                    <div style={{ overflowX: 'auto', marginBottom: 14 }}>
-                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12.5 }}>
-                        <thead>
-                          <tr style={{ backgroundColor: '#f1f5f9', textAlign: 'left', color: '#334155' }}>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Patient ID</th>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>Ground Truth</th>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1' }}>5-View Audit</th>
-                            <th style={{ padding: '10px', borderBottom: '1px solid #cbd5e1', textAlign: 'right' }}>Action</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {validationStudies.map((st) => (
-                            <tr key={st.patientId} style={{ borderBottom: '1px solid #e2e8f0' }}>
-                              <td style={{ padding: '10px', fontWeight: 700 }}>{st.patientId}</td>
-                              <td style={{ padding: '10px', fontWeight: 600, color: '#0369a1' }}>{st.groundTruth}</td>
-                              <td style={{ padding: '10px', fontFamily: 'monospace', fontSize: 11.5 }}>({st.viewAuditString})</td>
-                              <td style={{ padding: '10px', textAlign: 'right' }}>
-                                <button
-                                  onClick={() => removeValidationStudy(st.patientId)}
-                                  disabled={isLiveProcessing}
-                                  style={{
-                                    padding: '5px 10px',
-                                    borderRadius: 6,
-                                    border: '1px solid #fca5a5',
-                                    backgroundColor: '#fef2f2',
-                                    color: '#b91c1c',
-                                    fontSize: 11.5,
-                                    fontWeight: 700,
-                                    cursor: isLiveProcessing ? 'not-allowed' : 'pointer',
-                                  }}
-                                >
-                                  Remove
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      {['ALL', 'DONE', 'PROCESSING', 'ERROR', 'WAITING'].map((stKey) => (
+                        <button
+                          key={stKey}
+                          onClick={() => setStatusFilter(stKey)}
+                          style={{
+                            padding: '6px 11px',
+                            borderRadius: 7,
+                            border: statusFilter === stKey ? '1px solid #0284c7' : '1px solid #cbd5e1',
+                            backgroundColor: statusFilter === stKey ? '#e0f2fe' : '#ffffff',
+                            color: statusFilter === stKey ? '#0369a1' : '#475569',
+                            fontSize: 11.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {stKey}
+                        </button>
+                      ))}
                     </div>
-                  )}
-
-                  {validationResults.length > 0 && (
-                    <div style={{ overflowX: 'auto', marginTop: 14 }}>
-                      <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                        <thead>
-                          <tr style={{ backgroundColor: '#0f172a', color: '#ffffff', textAlign: 'left' }}>
-                            <th style={{ padding: '11px 12px' }}>Patient ID</th>
-                            <th style={{ padding: '11px 12px' }}>GROUND TRUTH</th>
-                            <th style={{ padding: '11px 12px' }}>AI PREDICTION</th>
-                            <th style={{ padding: '11px 12px' }}>AI CONFIDENCE SCORE (OUT OF 5 VIEWS)</th>
-                            <th style={{ padding: '11px 12px' }}>5-View Audit</th>
-                            <th style={{ padding: '11px 12px', textAlign: 'right' }}>Action</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {validationResults.map((row, idx) => (
-                            <tr key={idx} style={{ borderBottom: '1px solid #cbd5e1', backgroundColor: row.isMatch ? '#f0fdf4' : '#ffffff' }}>
-                              <td style={{ padding: '10px 12px', fontWeight: 700 }}>{row.patientId}</td>
-                              <td style={{ padding: '10px 12px', fontWeight: 700, color: '#0f172a' }}>{row.groundTruth}</td>
-                              <td style={{ padding: '10px 12px', fontWeight: 800, color: row.isMatch ? '#15803d' : '#b91c1c' }}>
-                                {row.aiPrediction}
-                              </td>
-                              <td style={{ padding: '10px 12px', fontWeight: 800, color: '#0369a1' }}>{row.confidenceScore}</td>
-                              <td style={{ padding: '10px 12px', fontSize: 11.5, fontFamily: 'monospace', color: '#475569' }}>
-                                ({row.viewAudit})
-                              </td>
-                              <td style={{ padding: '10px 12px', textAlign: 'right' }}>
-                                <button
-                                  onClick={() => removeValidationStudy(row.patientId)}
-                                  style={{
-                                    padding: '4px 9px',
-                                    borderRadius: 6,
-                                    border: '1px solid #fca5a5',
-                                    backgroundColor: '#fef2f2',
-                                    color: '#b91c1c',
-                                    fontSize: 11.5,
-                                    fontWeight: 700,
-                                    cursor: 'pointer',
-                                  }}
-                                >
-                                  Remove
-                                </button>
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {isLiveProcessing && (
-                <div
-                  style={{
-                    position: 'fixed',
-                    bottom: 24,
-                    right: 24,
-                    width: 440,
-                    backgroundColor: '#0f172a',
-                    color: '#ffffff',
-                    borderRadius: 14,
-                    padding: 20,
-                    boxShadow: '0 20px 35px rgba(0, 0, 0, 0.35)',
-                    border: '1px solid #38bdf8',
-                    zIndex: 9999,
-                  }}
-                >
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <span style={{ fontSize: 12, fontWeight: 800, color: '#38bdf8', textTransform: 'uppercase' }}>
-                      LIVE 5-VIEW AI PROCESSING
-                    </span>
-                    <span style={{ fontSize: 12, fontWeight: 700, color: '#cbd5e1' }}>
-                      Sample {liveBatchProgress.current} / {liveBatchProgress.total}
-                    </span>
                   </div>
 
-                  <div style={{ fontSize: 16, fontWeight: 800, marginTop: 6 }}>
-                    Active Patient: {livePatientId}
-                  </div>
+                  {/* Expandable Patient Cards (Click to expand PLAX, PSAX, A4C, A2C, A3C with ✓ / ✕) */}
+                  <div style={{ maxHeight: 540, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10, paddingRight: 4 }}>
+                    {filteredCohortStudies.map((st) => {
+                      const isExpanded = Boolean(expandedPatientIds[st.patientId]);
+                      const valRow = validationResults.find((r) => r.patientId === st.patientId);
 
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 14 }}>
-                    {STANDARD_VIEWS.map((viewName) => {
-                      const st = liveViewStates[viewName] || 'IDLE';
-                      let bg = '#1e293b';
-                      let border = '#475569';
-                      let text = '#94a3b8';
-                      let statusLabel = 'WAITING';
-
-                      if (st === 'PROCESSING') {
-                        bg = '#1e3a8a';
-                        border = '#3b82f6';
-                        text = '#93c5fd';
-                        statusLabel = 'PROCESSING (LOADING)...';
-                      } else if (st === 'COMPLETED') {
-                        bg = '#14532d';
-                        border = '#22c55e';
-                        text = '#86efac';
-                        statusLabel = `${viewName} COMPLETED`;
-                      } else if (st === 'ERROR') {
-                        bg = '#7f1d1d';
-                        border = '#ef4444';
-                        text = '#fca5a5';
-                        statusLabel = `${viewName} ERROR`;
-                      } else if (st === 'MISSING') {
-                        bg = '#1e293b';
-                        border = '#64748b';
-                        text = '#cbd5e1';
-                        statusLabel = `${viewName}-MISSING`;
+                      let pillBg = '#f1f5f9';
+                      let pillColor = '#475569';
+                      let pillText = 'Waiting';
+                      if (st.overallStatus === 'PROCESSING') {
+                        pillBg = '#dbeafe';
+                        pillColor = '#1d4ed8';
+                        pillText = 'Processing...';
+                      } else if (st.overallStatus === 'DONE') {
+                        pillBg = '#dcfce7';
+                        pillColor = '#15803d';
+                        pillText = 'Done';
+                      } else if (st.overallStatus === 'ERROR') {
+                        pillBg = '#fee2e2';
+                        pillColor = '#b91c1c';
+                        pillText = 'Error';
                       }
 
                       return (
                         <div
-                          key={viewName}
+                          key={st.patientId}
                           style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            alignItems: 'center',
-                            padding: '8px 12px',
-                            borderRadius: 8,
-                            backgroundColor: bg,
-                            border: `1px solid ${border}`,
-                            fontSize: 12.5,
-                            fontWeight: 700,
+                            borderRadius: 11,
+                            border: isExpanded ? '1.5px solid #0284c7' : '1px solid #cbd5e1',
+                            backgroundColor: isExpanded ? '#f8fafc' : '#ffffff',
+                            overflow: 'hidden',
                           }}
                         >
-                          <span>{viewName}</span>
-                          <span style={{ color: text }}>{statusLabel}</span>
+                          {/* Collapsed Patient Summary Row */}
+                          <div
+                            onClick={() => toggleExpandPatient(st.patientId)}
+                            style={{
+                              padding: '13px 16px',
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 12,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <div>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <span style={{ fontSize: 12, color: '#0284c7', fontWeight: 800 }}>
+                                  {isExpanded ? '▼' : '▶'}
+                                </span>
+                                <span style={{ fontSize: 14.5, fontWeight: 800, color: '#0f172a' }}>
+                                  {st.patientId}
+                                </span>
+                                <span style={{ fontSize: 12, fontWeight: 700, color: '#0369a1', backgroundColor: '#f0f9ff', padding: '2px 8px', borderRadius: 6 }}>
+                                  GT: {st.groundTruth}
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 12, color: '#475569', marginTop: 4, paddingLeft: 18 }}>
+                                {st.overallStatus === 'DONE' ? '✓ ' : ''}
+                                5-View Echo Study ({st.availableCount}/5 views available) •{' '}
+                                <span style={{ color: '#0284c7', fontWeight: 600 }}>
+                                  {isExpanded ? 'click to hide' : 'click to inspect PLAX, PSAX, A4C, A2C, A3C'}
+                                </span>
+                                {st.trained && cohortMode === 'train' && (
+                                  <strong style={{ marginLeft: 10, color: '#15803d' }}>
+                                    • TRAINED ({st.confidenceScore})
+                                  </strong>
+                                )}
+                                {valRow && cohortMode === 'validate' && (
+                                  <strong style={{ marginLeft: 10, color: valRow.isMatch ? '#15803d' : '#b91c1c' }}>
+                                    • AI: {valRow.aiPrediction} ({valRow.confidenceScore})
+                                  </strong>
+                                )}
+                              </div>
+                            </div>
+
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }} onClick={(e) => e.stopPropagation()}>
+                              <span
+                                style={{
+                                  padding: '5px 12px',
+                                  borderRadius: 999,
+                                  backgroundColor: pillBg,
+                                  color: pillColor,
+                                  fontWeight: 800,
+                                  fontSize: 12,
+                                }}
+                              >
+                                {pillText}
+                              </span>
+
+                              <button
+                                onClick={() =>
+                                  cohortMode === 'train'
+                                    ? removeTrainingStudy(st.patientId)
+                                    : removeValidationStudy(st.patientId)
+                                }
+                                disabled={isLiveRunning}
+                                style={{
+                                  padding: '5px 10px',
+                                  borderRadius: 6,
+                                  border: '1px solid #fca5a5',
+                                  backgroundColor: '#fef2f2',
+                                  color: '#b91c1c',
+                                  fontSize: 11.5,
+                                  fontWeight: 700,
+                                  cursor: isLiveRunning ? 'not-allowed' : 'pointer',
+                                }}
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Expanded Single-Patient View Pipeline (✓ Completed, ✕ Error, ⟳ Processing, — Missing) */}
+                          {isExpanded && (
+                            <div style={{ padding: '14px 18px', borderTop: '1px solid #e2e8f0', backgroundColor: '#ffffff' }}>
+                              <div style={{ fontSize: 11.5, fontWeight: 800, color: '#475569', textTransform: 'uppercase', marginBottom: 10 }}>
+                                5-View Acoustic Window Pipeline ({st.patientId})
+                              </div>
+
+                              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 10 }}>
+                                {STANDARD_VIEWS.map((vName) => {
+                                  const vSt = st.viewStatuses[vName] || 'MISSING';
+                                  const vErr = st.viewErrors?.[vName];
+                                  const fileName = st.viewFiles?.[vName]?.name || 'No file';
+
+                                  let cardBg = '#f8fafc';
+                                  let cardBorder = '#cbd5e1';
+                                  let icon = '•';
+                                  let iconColor = '#64748b';
+                                  let statusText = 'Waiting';
+
+                                  if (vSt === 'COMPLETED') {
+                                    cardBg = '#f0fdf4';
+                                    cardBorder = '#86efac';
+                                    icon = '✓';
+                                    iconColor = '#15803d';
+                                    statusText = 'Completed';
+                                  } else if (vSt === 'ERROR') {
+                                    cardBg = '#fef2f2';
+                                    cardBorder = '#fca5a5';
+                                    icon = '✕';
+                                    iconColor = '#dc2626';
+                                    statusText = 'Error';
+                                  } else if (vSt === 'PROCESSING') {
+                                    cardBg = '#eff6ff';
+                                    cardBorder = '#93c5fd';
+                                    icon = '⟳';
+                                    iconColor = '#1d4ed8';
+                                    statusText = 'Processing...';
+                                  } else if (vSt === 'MISSING') {
+                                    cardBg = '#fffbeb';
+                                    cardBorder = '#fde68a';
+                                    icon = '—';
+                                    iconColor = '#b45309';
+                                    statusText = 'Missing';
+                                  }
+
+                                  return (
+                                    <div
+                                      key={vName}
+                                      style={{
+                                        padding: '10px 12px',
+                                        borderRadius: 9,
+                                        backgroundColor: cardBg,
+                                        border: `1px solid ${cardBorder}`,
+                                      }}
+                                    >
+                                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                                        <span style={{ fontWeight: 800, fontSize: 13, color: '#0f172a' }}>{vName}</span>
+                                        <span style={{ fontWeight: 900, fontSize: 15, color: iconColor }}>{icon}</span>
+                                      </div>
+                                      <div style={{ fontSize: 11.5, fontWeight: 700, color: iconColor, marginTop: 3 }}>
+                                        {statusText}
+                                      </div>
+                                      <div style={{ fontSize: 10.5, color: '#64748b', marginTop: 3, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={fileName}>
+                                        {fileName}
+                                      </div>
+                                      {vErr && (
+                                        <div style={{ fontSize: 10.5, color: '#b91c1c', marginTop: 4, fontWeight: 600 }}>
+                                          {vErr}
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })}
                   </div>
+                </div>
+              )}
+
+              {/* Validation Output Summary Table (N = 185) */}
+              {cohortMode === 'validate' && validationResults.length > 0 && (
+                <div style={{ overflowX: 'auto', marginTop: 22 }}>
+                  <h3 style={{ margin: '0 0 10px 0', fontSize: 15, fontWeight: 800, color: '#0f172a' }}>
+                    Validation Cohort Classification Summary ({validationResults.length} Evaluated)
+                  </h3>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                    <thead>
+                      <tr style={{ backgroundColor: '#0f172a', color: '#ffffff', textAlign: 'left' }}>
+                        <th style={{ padding: '11px 12px' }}>Patient ID</th>
+                        <th style={{ padding: '11px 12px' }}>GROUND TRUTH</th>
+                        <th style={{ padding: '11px 12px' }}>AI PREDICTION</th>
+                        <th style={{ padding: '11px 12px' }}>AI CONFIDENCE SCORE (OUT OF 5 VIEWS)</th>
+                        <th style={{ padding: '11px 12px' }}>5-View Audit</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {validationResults.map((row, idx) => (
+                        <tr key={idx} style={{ borderBottom: '1px solid #cbd5e1', backgroundColor: row.isMatch ? '#f0fdf4' : '#ffffff' }}>
+                          <td style={{ padding: '10px 12px', fontWeight: 700 }}>{row.patientId}</td>
+                          <td style={{ padding: '10px 12px', fontWeight: 700, color: '#0f172a' }}>{row.groundTruth}</td>
+                          <td style={{ padding: '10px 12px', fontWeight: 800, color: row.isMatch ? '#15803d' : '#b91c1c' }}>
+                            {row.aiPrediction}
+                          </td>
+                          <td style={{ padding: '10px 12px', fontWeight: 800, color: '#0369a1' }}>{row.confidenceScore}</td>
+                          <td style={{ padding: '10px 12px', fontSize: 11.5, fontFamily: 'monospace', color: '#475569' }}>
+                            ({row.viewAudit})
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
                 </div>
               )}
             </section>
